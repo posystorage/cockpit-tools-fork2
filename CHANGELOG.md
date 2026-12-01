@@ -12,6 +12,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [1.5.5] - 2026-11-30
 
+### Fork integration
+
+- **Model fingerprinting** uses ModelTrace V6 with 22 calibrated references, including GPT-6.1 Sol. GPT-5.5 remains a historical reference only. When the evidence is insufficient, results show the unknown-source probability and the reason attribution was declined.
+- **Codex API Service** retains the Rust gateway and official authorization, account activity, historical usage, and session mapping. Stream recovery after a private startup retry keeps the original route, credentials, endpoint, and request body.
+- **Codex Desktop** retains per-instance controls for local API Service sending and the native quota notice. The quota display preference is kept without rewriting the shared quota cache.
+
 ### Added
 
 - **Antigravity wakeup tasks** and manual tests default to ACP, which uses a compatible Antigravity CLI.
