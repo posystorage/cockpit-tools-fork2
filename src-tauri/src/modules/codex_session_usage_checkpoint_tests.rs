@@ -58,7 +58,7 @@ fn parser_batches_resume_without_replaying_history() {
     loop {
         let parsed =
             parse_codex_file_batch(&file, Some(PARENT_ID.into()), checkpoint, &mut reader).unwrap();
-        assert!(parsed.token_events.len() <= INSERT_BATCH_SIZE);
+        assert!(parsed.token_events.len() <= crate::modules::background_maintenance::BATCH_ROWS);
         events += parsed.token_events.len();
         batches += 1;
         if parsed.checkpoint.complete {
@@ -157,6 +157,7 @@ fn session_rollup_matches_report_before_and_after_backfill_and_append() {
         from_timestamp: Some(1_780_000_002),
         to_timestamp: Some(1_780_000_004),
         instance_id: Some("i".into()),
+        ..Default::default()
     };
     let before = store.query(&query).unwrap();
     while !SESSION_USAGE_ROLLUP.batch(&conn).unwrap() {}

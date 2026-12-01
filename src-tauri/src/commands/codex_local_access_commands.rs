@@ -32,16 +32,6 @@ pub async fn codex_local_access_restore_claude_code_settings() -> Result<(), Str
 }
 
 #[tauri::command]
-pub async fn codex_local_access_get_overload_status() -> Result<codex_local_access::LocalAccessOverloadStatus, String> {
-    codex_local_access::get_local_access_overload_status().await
-}
-
-#[tauri::command]
-pub async fn codex_local_access_update_overload_retry(enabled: bool) -> Result<bool, String> {
-    codex_local_access::update_local_access_overload_retry(enabled).await
-}
-
-#[tauri::command]
 pub async fn codex_local_access_query_overload_counts(start_at: i64, end_at: i64) -> Result<std::collections::HashMap<String, u64>, String> {
     codex_local_access::query_local_access_overload_counts(start_at, end_at).await
 }
@@ -326,9 +316,25 @@ pub async fn codex_local_access_update_backup_dispatch(
 #[tauri::command]
 pub async fn codex_local_access_update_account_quota_floor(
     account_id: String,
-    minimum_remaining_percent: Option<i32>,
+    floors: crate::models::codex_local_access::CodexLocalAccessQuotaFloors,
 ) -> Result<CodexLocalAccessState, String> {
-    codex_local_access::update_local_access_account_quota_floor(account_id, minimum_remaining_percent).await
+    codex_local_access::update_local_access_account_quota_floor(account_id, floors).await
+}
+
+#[tauri::command]
+pub async fn codex_local_access_update_account_speed(
+    account_id: String,
+    speed: Option<CodexAppSpeed>,
+) -> Result<CodexLocalAccessState, String> {
+    codex_local_access::update_local_access_account_speed(account_id, speed).await
+}
+
+#[tauri::command]
+pub async fn codex_local_access_update_account_concurrency_limit(
+    account_id: String,
+    max_concurrency: Option<u16>,
+) -> Result<CodexLocalAccessState, String> {
+    codex_local_access::update_local_access_account_concurrency_limit(account_id, max_concurrency).await
 }
 
 #[tauri::command]
@@ -700,6 +706,10 @@ async fn codex_local_access_activate_internal(
     ));
 
     logger::log_info("API 服务启动模式下跳过 OpenCode / OpenClaw OAuth 同步");
+
+    if launch_target.is_default {
+        crate::modules::ssh_server::api_service_activated(launch_after_switch);
+    }
 
     if launch_after_switch {
         let launch_started = Instant::now();

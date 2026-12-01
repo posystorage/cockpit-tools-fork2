@@ -1,5 +1,187 @@
 // Codex Local Access 测试：Takeover reconciliation, gateway configuration and remaining integration cases。
 // 测试与生产实现共享 super 作用域，验证真实网关、持久化和请求协议行为。
+    #[test]
+    fn bounded_network_client_policy_writes_only_selected_local_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let collection = test_local_access_collection(Vec::new());
+        let input = r#"
+model_provider = "codex_local_access"
+[model_providers.codex_local_access]
+base_url = "http://127.0.0.1:8317/v1"
+request_max_retries = 7
+[model_providers.other]
+request_max_retries = 6
+stream_max_retries = 8
+"#;
+        let path = super::profile_config_path(dir.path());
+        fs::write(&path, input).unwrap();
+        super::write_local_access_profile_transport_config(
+            dir.path(), &collection, "unused", None, false,
+        ).unwrap();
+        let output = fs::read_to_string(&path).unwrap();
+        let doc = output.parse::<Document>().unwrap();
+        let provider = &doc["model_providers"]["codex_local_access"];
+        assert_eq!(provider["request_max_retries"].as_integer(), Some(7));
+        assert_eq!(provider["stream_max_retries"].as_integer(), Some(2));
+        assert_eq!(doc["model_providers"]["other"]["request_max_retries"].as_integer(), Some(6));
+        assert_eq!(doc["model_providers"]["other"]["stream_max_retries"].as_integer(), Some(8));
+        super::write_local_access_profile_transport_config(
+            dir.path(), &collection, "unused", None, false,
+        ).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), output);
+
+        let external = input.replace("model_provider = \"codex_local_access\"", "model_provider = \"other\"");
+        fs::write(&path, &external).unwrap();
+        super::write_local_access_profile_transport_config(
+            dir.path(), &collection, "unused", None, false,
+        ).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), external);
+    }
+
+    #[test]
+    fn bounded_network_client_policy_restores_backup_and_preserves_later_edits() {
+        let current = r#"
+model_provider = "codex_local_access"
+[model_providers.codex_local_access]
+base_url = "http://127.0.0.1:8317/v1"
+request_max_retries = 0
+stream_max_retries = 0
+[model_providers.other]
+request_max_retries = 9
+"#;
+        let backup = r#"
+model_provider = "openai"
+[model_providers.codex_local_access]
+request_max_retries = 3
+stream_max_retries = 2
+"#;
+        let restored = restore_config_toml_from_takeover_backup(Some(current), Some(backup))
+            .unwrap().unwrap().parse::<Document>().unwrap();
+        assert_eq!(restored["model_provider"].as_str(), Some("openai"));
+        assert_eq!(restored["model_providers"]["codex_local_access"]["request_max_retries"].as_integer(), Some(3));
+        assert_eq!(restored["model_providers"]["codex_local_access"]["stream_max_retries"].as_integer(), Some(2));
+        assert_eq!(restored["model_providers"]["other"]["request_max_retries"].as_integer(), Some(9));
+
+        let edited = current.replace("request_max_retries = 0", "request_max_retries = 7")
+            .replace("stream_max_retries = 0", "");
+        let restored = restore_config_toml_from_takeover_backup(Some(&edited), Some(backup))
+            .unwrap().unwrap().parse::<Document>().unwrap();
+        let provider = &restored["model_providers"]["codex_local_access"];
+        assert_eq!(provider["request_max_retries"].as_integer(), Some(7));
+        assert!(provider.get("stream_max_retries").is_none());
+
+        for backup in [None, Some("model_provider = 'openai'"), Some("[model_providers.codex_local_access]\nname = 'original'\n")] {
+            let restored = restore_config_toml_from_takeover_backup(Some(current), backup)
+                .unwrap().unwrap().parse::<Document>().unwrap();
+            for key in super::LOCAL_ACCESS_CLIENT_RETRY_KEYS {
+                assert!(restored["model_providers"]["codex_local_access"].get(key).is_none());
+            }
+        }
+        let detached = current.replace("model_provider = \"codex_local_access\"", "model_provider = \"other\"");
+        let restored = restore_config_toml_from_takeover_backup(Some(&detached), Some(backup))
+            .unwrap().unwrap().parse::<Document>().unwrap();
+        assert_eq!(restored["model_provider"].as_str(), Some("other"));
+        assert_eq!(restored["model_providers"]["codex_local_access"]["stream_max_retries"].as_integer(), Some(0));
+    }
+
+    #[test]
+    fn bounded_network_client_policy_upgrades_owned_profile_without_auth_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut collection = test_local_access_collection(Vec::new());
+        collection.enabled = true;
+        let input = format!(
+            "model_provider = 'codex_local_access'\n[model_providers.codex_local_access]\nbase_url = '{}'\nexperimental_bearer_token = '{}'\nrequest_max_retries = 0\nstream_max_retries = 0\n",
+            build_collection_base_url(&collection), collection.api_key,
+        );
+        let path = super::profile_config_path(dir.path());
+        fs::write(&path, input).unwrap();
+        let auth = "{\"auth_mode\":\"chatgpt\",\"tokens\":{\"access_token\":\"fixture\"}}";
+        fs::write(super::profile_auth_path(dir.path()), auth).unwrap();
+        super::remember_takeover_ownership(dir.path()).unwrap();
+        super::maintain_local_access_profile(dir.path(), &collection).unwrap();
+        let doc = fs::read_to_string(&path).unwrap().parse::<Document>().unwrap();
+        let provider = &doc["model_providers"]["codex_local_access"];
+        assert_eq!(provider["request_max_retries"].as_integer(), Some(1));
+        assert_eq!(provider["stream_max_retries"].as_integer(), Some(2));
+        assert_eq!(fs::read_to_string(super::profile_auth_path(dir.path())).unwrap(), auth);
+    }
+
+    #[tokio::test]
+    async fn client_retry_policy_remains_bounded_across_transports_and_preserves_user_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path();
+        let mut collection = test_local_access_collection(Vec::new());
+        collection.enabled = true;
+        collection.responses_websockets_enabled = true;
+        let path = super::profile_config_path(profile);
+
+        write_local_access_profile_takeover(profile, &collection, None, true)
+            .await
+            .unwrap();
+        let initial = fs::read_to_string(&path).unwrap();
+        let doc = initial.parse::<Document>().unwrap();
+        let provider = &doc["model_providers"]["codex_local_access"];
+        assert_eq!(provider["supports_websockets"].as_bool(), Some(true));
+        assert_eq!(provider["request_max_retries"].as_integer(), Some(1));
+        assert_eq!(provider["stream_max_retries"].as_integer(), Some(2));
+
+        collection.responses_websockets_enabled = false;
+        super::maintain_local_access_profile(profile, &collection).unwrap();
+        let http_only = fs::read_to_string(&path).unwrap();
+        let http_doc = http_only.parse::<Document>().unwrap();
+        let provider = &http_doc["model_providers"]["codex_local_access"];
+        assert_eq!(provider["supports_websockets"].as_bool(), Some(false));
+        assert_eq!(provider["request_max_retries"].as_integer(), Some(1));
+        assert_eq!(provider["stream_max_retries"].as_integer(), Some(2));
+
+        // A transport sync also upgrades the old request and stream retry values.
+        let legacy = http_only
+            .replace("request_max_retries = 1", "request_max_retries = 0")
+            .replace("stream_max_retries = 2", "stream_max_retries = 1");
+        fs::write(&path, legacy).unwrap();
+        collection.responses_websockets_enabled = true;
+        let auth_path = super::profile_auth_path(profile);
+        fs::write(&auth_path, r#"{"tokens":{"id_token":"fixture-id"}}"#).unwrap();
+        super::sync_owned_oauth_profile_websockets(profile, &collection).unwrap();
+        let resynced = fs::read_to_string(&path).unwrap();
+        let resynced_doc = resynced.parse::<Document>().unwrap();
+        let provider = &resynced_doc["model_providers"]["codex_local_access"];
+        assert_eq!(provider["supports_websockets"].as_bool(), Some(true));
+        assert_eq!(provider["request_max_retries"].as_integer(), Some(1));
+        assert_eq!(provider["stream_max_retries"].as_integer(), Some(2));
+
+        let backup = "model_provider = 'openai'\n[model_providers.codex_local_access]\nrequest_max_retries = 4\nstream_max_retries = 5\n";
+        let restored = restore_config_toml_from_takeover_backup(Some(&resynced), Some(backup))
+            .unwrap().unwrap().parse::<Document>().unwrap();
+        assert_eq!(restored["model_providers"]["codex_local_access"]["request_max_retries"].as_integer(), Some(4));
+        assert_eq!(restored["model_providers"]["codex_local_access"]["stream_max_retries"].as_integer(), Some(5));
+        let cleaned = restore_config_toml_from_takeover_backup(Some(&resynced), None)
+            .unwrap().unwrap().parse::<Document>().unwrap();
+        assert!(cleaned["model_providers"]["codex_local_access"].get("request_max_retries").is_none());
+        assert!(cleaned["model_providers"]["codex_local_access"].get("stream_max_retries").is_none());
+
+        // Explicit user overrides survive maintenance, WebSocket mode sync, re-takeover, and detach.
+        let customized = resynced
+            .replace("request_max_retries = 1", "request_max_retries = 2")
+            .replace("stream_max_retries = 2", "stream_max_retries = 3");
+        fs::write(&path, &customized).unwrap();
+        super::maintain_local_access_profile(profile, &collection).unwrap();
+        collection.responses_websockets_enabled = false;
+        super::sync_owned_oauth_profile_websockets(profile, &collection).unwrap();
+        collection.responses_websockets_enabled = true;
+        write_local_access_profile_takeover(profile, &collection, None, true)
+            .await
+            .unwrap();
+        let after_retakeover = fs::read_to_string(&path).unwrap();
+        let after_doc = after_retakeover.parse::<Document>().unwrap();
+        assert_eq!(after_doc["model_providers"]["codex_local_access"]["request_max_retries"].as_integer(), Some(2));
+        assert_eq!(after_doc["model_providers"]["codex_local_access"]["stream_max_retries"].as_integer(), Some(3));
+        let detached_custom = restore_config_toml_from_takeover_backup(Some(&after_retakeover), Some(backup))
+            .unwrap().unwrap().parse::<Document>().unwrap();
+        assert_eq!(detached_custom["model_providers"]["codex_local_access"]["request_max_retries"].as_integer(), Some(2));
+        assert_eq!(detached_custom["model_providers"]["codex_local_access"]["stream_max_retries"].as_integer(), Some(3));
+    }
+
     #[tokio::test]
     async fn service_pool_maintenance_preserves_external_router_and_live_identity() {
         let dir = tempfile::tempdir().unwrap();
@@ -646,6 +828,7 @@ experimental_bearer_token = "agt_codex_test"
         let mut collection = test_local_access_collection(Vec::new());
         let key = "deepseek-local-key".to_string();
         collection.api_keys.push(CodexLocalAccessApiKey {
+            workbuddy_delegate: None,
             max_reasoning_effort: None,
             id: "provider_gateway_deepseek".to_string(),
             label: "Provider Gateway: DeepSeek".to_string(),

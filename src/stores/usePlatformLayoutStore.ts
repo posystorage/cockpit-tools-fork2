@@ -14,7 +14,9 @@ const TRAY_MIGRATED_PLATFORM_IDS: PlatformId[] = [
   'codebuddy',
   'codebuddy_cn',
   'qoder',
+  'qoder_cn',
   'zcode',
+  't3code',
   'trae',
   'trae_solo',
   'trae_cn',
@@ -616,6 +618,9 @@ function normalizeGroupName(raw: unknown, fallbackPlatform: PlatformId): string 
   if (fallbackPlatform === 'codebuddy_cn') {
     return 'CodeBuddy CN';
   }
+  if (fallbackPlatform === 'qoder_cn') {
+    return 'Qoder CN';
+  }
   if (fallbackPlatform === 'github-copilot') {
     return 'GitHub Copilot';
   }
@@ -642,6 +647,9 @@ function normalizeGroupName(raw: unknown, fallbackPlatform: PlatformId): string 
   }
   if (fallbackPlatform === 'zcode') {
     return 'ZCode';
+  }
+  if (fallbackPlatform === 't3code') {
+    return 'T3 Code';
   }
   if (fallbackPlatform === 'trae') {
     return 'Trae';

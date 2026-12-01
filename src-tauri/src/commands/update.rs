@@ -195,6 +195,7 @@ pub fn get_update_runtime_info() -> Result<UpdateRuntimeInfo, String> {
         linux_install_kind: "disabled".to_string(),
         linux_managed_install_supported: false,
         updater_target: None,
+        macos_translocated: false,
     })
 }
 

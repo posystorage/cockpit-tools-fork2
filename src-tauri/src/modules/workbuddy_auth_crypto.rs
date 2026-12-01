@@ -163,11 +163,45 @@ fn key_state(international: bool) -> &'static (Mutex<KeyState>, Condvar) {
     if international { &INTERNATIONAL_KEY_STATE } else { &KEY_STATE }
 }
 
+/// Windows WorkBuddy 5.12+ separates the launcher from the Electron executable.
+#[cfg(any(target_os = "windows", test))]
+fn official_node_executable(launcher: &std::path::Path) -> std::path::PathBuf {
+    let Some(parent) = launcher.parent().filter(|path| !path.as_os_str().is_empty()) else {
+        return launcher.to_path_buf();
+    };
+    let Ok(entries) = std::fs::read_dir(parent.join("versions")) else {
+        return launcher.to_path_buf();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            if !entry.file_type().ok()?.is_dir() {
+                return None;
+            }
+            let version = entry.file_name().to_str()?.split('.')
+                .map(str::parse::<u32>)
+                .collect::<Result<Vec<_>, _>>().ok()?;
+            let executable = entry.path().join("WorkBuddy-app.exe");
+            executable.is_file().then_some((version, executable))
+        })
+        .max_by(|(left, _), (right, _)| left.cmp(right))
+        .map(|(_, executable)| executable)
+        .unwrap_or_else(|| launcher.to_path_buf())
+}
+
 fn load_official_key(international: bool) -> Result<OfficialKey, String> {
     let executable = if international {
         super::workbuddy_ai_account::resolve_executable()?
     } else {
-        super::process::resolve_workbuddy_launch_path()?
+        let launcher = super::process::resolve_workbuddy_launch_path().map_err(|error| {
+            super::process::format_workbuddy_app_path_error(
+                error,
+                &super::config::get_user_config().language,
+            )
+        })?;
+        #[cfg(target_os = "windows")]
+        let launcher = official_node_executable(&launcher);
+        launcher
     };
     let mut command = Command::new(executable);
     command
@@ -193,6 +227,7 @@ fn run_key_command(command: Command, timeout: Duration) -> Result<OfficialKey, S
         .enable_all()
         .build()
         .map_err(|_| INVALID)?;
+    let program = std::path::PathBuf::from(command.get_program());
     let mut output = runtime.block_on(async {
         let mut command = tokio::process::Command::from(command);
         command.kill_on_drop(true);
@@ -208,10 +243,11 @@ fn run_key_command(command: Command, timeout: Duration) -> Result<OfficialKey, S
             };
             let (status, output) = tokio::try_join!(child.wait(), read).map_err(|_| INVALID)?;
             if !status.success() {
-                return Err(
-                    "当前 WorkBuddy 客户端未提供可用的官方密钥接口，已停止覆盖，请更新客户端后重试"
-                        .to_string(),
-                );
+                return Err(super::i18n::translate(
+                    &super::config::get_user_config().language,
+                    "workbuddy.errors.keyProcessFailed",
+                    &[("path", &program.to_string_lossy())],
+                ));
             }
             Ok(output)
         })
@@ -516,6 +552,31 @@ mod tests {
         wrapper.as_object_mut().unwrap().remove("scheme");
         wrapper["$wbEncrypted"] = json!(2);
         assert!(key.open(&wrapper).is_err());
+    }
+
+    #[test]
+    fn versioned_app_executable_is_preferred_over_launcher() {
+        let root = tempfile::tempdir().unwrap();
+        let launcher = root.path().join("WorkBuddy.exe");
+        let old = root.path().join("versions/5.9.99/WorkBuddy-app.exe");
+        let current = root.path().join("versions/5.12.1/WorkBuddy-app.exe");
+        for executable in [&old, &current] {
+            std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+            std::fs::write(executable, b"app").unwrap();
+        }
+        // An incomplete update and an invalid version must not displace a usable build.
+        std::fs::create_dir_all(root.path().join("versions/5.13.0")).unwrap();
+        let invalid = root.path().join("versions/latest/WorkBuddy-app.exe");
+        std::fs::create_dir_all(invalid.parent().unwrap()).unwrap();
+        std::fs::write(invalid, b"app").unwrap();
+        assert_eq!(official_node_executable(&launcher), current);
+    }
+
+    #[test]
+    fn launch_path_without_versions_is_kept_for_legacy_layout() {
+        let root = tempfile::tempdir().unwrap();
+        let launcher = root.path().join("WorkBuddy.exe");
+        assert_eq!(official_node_executable(&launcher), launcher);
     }
 
     #[test]

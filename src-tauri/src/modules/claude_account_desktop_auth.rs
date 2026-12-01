@@ -294,50 +294,76 @@ fn terminate_desktop_auth_helper(pid: Option<u32>) {
 }
 
 #[cfg(target_os = "macos")]
-fn is_claude_desktop_running() -> bool {
-    std::process::Command::new("pgrep")
-        .args(["-x", "Claude"])
+fn collect_claude_desktop_main_pids() -> Result<Vec<u32>, String> {
+    use crate::modules::process::macos_process_executable;
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+
+    let output = std::process::Command::new("ps")
+        .args(["-axo", "pid="])
         .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false)
-}
-
-#[cfg(target_os = "macos")]
-fn collect_claude_desktop_main_pids() -> Vec<u32> {
-    let output = std::process::Command::new("pgrep")
-        .args(["-x", "Claude"])
-        .output();
-    let mut pids = output
-        .ok()
-        .and_then(|output| String::from_utf8(output.stdout).ok())
-        .map(|stdout| {
-            stdout
-                .lines()
-                .filter_map(|line| line.trim().parse::<u32>().ok())
-                .filter(|pid| *pid != 0)
-                .collect::<Vec<_>>()
+        .map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        return Err(format!("ps: {}", output.status));
+    }
+    let candidates: Vec<_> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.trim().parse::<u32>().ok())
+        .filter(|pid| {
+            macos_process_executable(*pid)
+                .is_some_and(|exe| exe.to_ascii_lowercase().ends_with(".app/contents/macos/claude"))
         })
-        .unwrap_or_default();
-    pids.sort_unstable();
-    pids.dedup();
-    pids
-}
+        .map(Pid::from_u32)
+        .collect();
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
 
-#[cfg(target_os = "macos")]
-fn force_kill_claude_desktop_main_processes() {
-    let pids = collect_claude_desktop_main_pids();
-    if pids.is_empty() {
-        return;
+    let default_dir = get_default_claude_desktop_user_data_dir()?;
+    let default_dir = std::fs::canonicalize(&default_dir).unwrap_or(default_dir);
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&candidates),
+        true,
+        ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+    );
+
+    let mut pids = Vec::new();
+    for pid in candidates {
+        let Some(process) = system.process(pid) else {
+            continue;
+        };
+        let cmd = process.cmd();
+        if cmd.is_empty() {
+            return Err(format!("[Claude] unable to read arguments for PID {pid}"));
+        }
+        let mut args = cmd.iter().skip(1).map(|arg| arg.to_string_lossy());
+        let mut profile = None;
+        let mut helper = false;
+        while let Some(arg) = args.next() {
+            match arg.as_ref() {
+                "--" => break,
+                "--type" => helper = true,
+                "--user-data-dir" => profile = args.next().map(|dir| dir.into_owned()),
+                _ if arg.starts_with("--type=") => helper = true,
+                _ => {
+                    if let Some(dir) = arg.strip_prefix("--user-data-dir=") {
+                        profile = Some(dir.to_owned());
+                    }
+                }
+            }
+        }
+        if helper {
+            continue;
+        }
+        if let Some(dir) = profile.filter(|dir| !dir.is_empty()) {
+            let dir = std::path::PathBuf::from(dir);
+            if std::fs::canonicalize(&dir).unwrap_or(dir) != default_dir {
+                continue;
+            }
+        }
+        pids.push(pid.as_u32());
     }
-    logger::log_warn(&format!(
-        "[Claude] force killing main processes before profile write: {}",
-        crate::modules::process::summarize_pid_list_for_log(&pids)
-    ));
-    for pid in pids {
-        let _ = std::process::Command::new("kill")
-            .args(["-9", &pid.to_string()])
-            .output();
-    }
+    Ok(pids)
 }
 
 #[cfg(target_os = "windows")]
@@ -356,47 +382,43 @@ fn is_claude_desktop_running() -> bool {
 
 #[cfg(target_os = "macos")]
 fn quit_claude_desktop_for_profile_write() -> Result<(), String> {
-    if !is_claude_desktop_running() {
+    let pids = collect_claude_desktop_main_pids()?;
+    if pids.is_empty() {
         return Ok(());
     }
     logger::log_info("[Claude] closing Claude before profile write");
-    let _ = std::process::Command::new("osascript")
-        .args([
-            "-e",
-            &format!(
-                "tell application id \"{}\" to quit",
-                CLAUDE_DESKTOP_BUNDLE_ID_MACOS
-            ),
-        ])
-        .output();
+    for pid in pids {
+        if !crate::modules::process::request_desktop_graceful_close(pid, "Claude") {
+            let _ = std::process::Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .output();
+        }
+    }
     for _ in 0..40 {
-        if !is_claude_desktop_running() {
+        if collect_claude_desktop_main_pids()?.is_empty() {
             std::thread::sleep(std::time::Duration::from_millis(300));
             return Ok(());
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
 
-    if let Ok(target_dir) = get_default_claude_desktop_user_data_dir() {
-        let target_dir = target_dir.to_string_lossy().to_string();
-        if let Err(error) = crate::modules::claude_instance::close_claude(&[target_dir], 8) {
-            logger::log_warn(&format!(
-                "[Claude] managed close before profile write failed: {}",
-                error
-            ));
+    for pid in collect_claude_desktop_main_pids()? {
+        let _ = crate::modules::process::close_pid(pid, 8);
+    }
+    let remaining_pids = collect_claude_desktop_main_pids()?;
+    if !remaining_pids.is_empty() {
+        logger::log_warn(&format!(
+            "[Claude] force killing default main processes before profile write: {}",
+            crate::modules::process::summarize_pid_list_for_log(&remaining_pids)
+        ));
+        for pid in remaining_pids {
+            let _ = std::process::Command::new("kill")
+                .args(["-9", &pid.to_string()])
+                .output();
         }
     }
-    for _ in 0..24 {
-        if !is_claude_desktop_running() {
-            std::thread::sleep(std::time::Duration::from_millis(500));
-            return Ok(());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(250));
-    }
-
-    force_kill_claude_desktop_main_processes();
     for _ in 0..20 {
-        if !is_claude_desktop_running() {
+        if collect_claude_desktop_main_pids()?.is_empty() {
             std::thread::sleep(std::time::Duration::from_millis(500));
             return Ok(());
         }
@@ -613,7 +635,7 @@ pub fn sync_cli_account_from_config_dir_if_same(
     sync_cli_account_from_config_dir(
         account_id,
         config_dir,
-        false,
+        CliCredentialSource::Explicit,
         read_claude_code_credentials_for_sync,
     )
 }
@@ -621,7 +643,7 @@ pub fn sync_cli_account_from_config_dir_if_same(
 fn sync_cli_account_from_config_dir(
     account_id: &str,
     config_dir: &Path,
-    require_bound: bool,
+    source: CliCredentialSource<'_>,
     read_credentials: impl FnOnce(&Path) -> Result<Value, String>,
 ) -> Result<Option<ClaudeAccount>, String> {
     let existing = load_account(account_id).ok_or_else(|| "Claude 账号不存在".to_string())?;
@@ -632,12 +654,12 @@ fn sync_cli_account_from_config_dir(
         return Ok(None);
     }
 
-    let bound_config = if require_bound {
+    let verified_config = if source != CliCredentialSource::Explicit {
         let config_path = get_claude_code_global_config_path(config_dir)?;
         let Some(config) = read_config_file(&config_path)? else {
             return Ok(None);
         };
-        if !cli_config_matches_account(&existing, &config) {
+        if !source.matches_account(&existing, &config) {
             return Ok(None);
         }
         Some(config)
@@ -668,9 +690,9 @@ fn sync_cli_account_from_config_dir(
         return Ok(None);
     };
     if config_oauth_account(&config_raw).is_none()
-        || bound_config.as_ref().is_some_and(|before| {
+        || verified_config.as_ref().is_some_and(|before| {
             config_oauth_account(before) != config_oauth_account(&config_raw)
-                || !cli_config_matches_account(&existing, &config_raw)
+                || !source.matches_account(&existing, &config_raw)
         })
     {
         return Ok(None);
@@ -693,15 +715,16 @@ fn sync_cli_account_from_config_dir(
         return Ok(Some(existing));
     }
 
-    if require_bound
-        && !bound_cli_config_dirs(
+    if let CliCredentialSource::BoundInstance(bound_default_dir) = source {
+        if !bound_cli_config_dirs(
             &crate::modules::claude_instance::load_instance_store()?,
             account_id,
-            get_default_claude_code_config_dir().ok(),
+            bound_default_dir.map(Path::to_path_buf),
         )
         .contains(config_dir)
-    {
-        return Ok(None);
+        {
+            return Ok(None);
+        }
     }
 
     logger::log_info(&format!(
@@ -2618,6 +2641,42 @@ fn managed_env_keys_for_settings(settings_path: &Path) -> BTreeSet<String> {
     keys
 }
 
+pub(super) struct ClaudeCodeProfileAuthSnapshot {
+    managed_env_keys: BTreeSet<String>,
+    #[cfg(target_os = "macos")]
+    keychain: Option<Option<Value>>,
+}
+
+impl ClaudeCodeProfileAuthSnapshot {
+    pub(super) fn capture(config_dir: &Path, _writes_oauth: bool) -> Result<Self, String> {
+        let settings_path = get_claude_code_settings_path(config_dir);
+        let managed_env_keys = read_settings_managed_env_keys()
+            .remove(&managed_env_store_key(&settings_path))
+            .unwrap_or_default().into_iter().collect();
+        Ok(Self {
+            managed_env_keys,
+            #[cfg(target_os = "macos")]
+            keychain: _writes_oauth.then(|| read_claude_code_keychain_credentials(config_dir)).transpose()?,
+        })
+    }
+
+    pub(super) fn restore(self, config_dir: &Path) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        if let Some(saved) = self.keychain {
+            match saved {
+                Some(credentials) => write_claude_code_keychain_credentials(config_dir, &credentials)?,
+                None => {
+                    delete_claude_code_keychain_credentials(config_dir);
+                    if read_claude_code_keychain_credentials(config_dir)?.is_some() {
+                        return Err("Claude Code profile keychain rollback failed".into());
+                    }
+                }
+            }
+        }
+        record_settings_managed_env_keys(&get_claude_code_settings_path(config_dir), self.managed_env_keys)
+    }
+}
+
 fn clear_api_key_env_from_claude_code_settings(config_dir: &Path) -> Result<(), String> {
     let settings_path = get_claude_code_settings_path(config_dir);
     let recorded_keys = read_settings_managed_env_keys();
@@ -3354,14 +3413,8 @@ pub async fn refresh_account_quota(account_id: &str) -> Result<ClaudeAccount, St
         return save_account_and_index(account);
     }
     if account.auth_mode == ClaudeAuthMode::DesktopOAuth {
-        let snapshot_dir = resolve_valid_desktop_profile_dir(&mut account)?;
-        let local_profile_applied = apply_desktop_local_profile(&mut account, &snapshot_dir);
-        let silent_result = fetch_desktop_web_profile_silent(&snapshot_dir).await;
-        let web_profile_result =
-            resolve_desktop_web_profile_with_hidden_probe(account_id, silent_result, || {
-                probe_desktop_web_profile_hidden_with_cooldown(account_id, &snapshot_dir)
-            })
-            .await;
+        let (local_profile_applied, web_profile_result) =
+            refresh_desktop_oauth_web_profile(&mut account).await?;
         match web_profile_result {
             Ok(web_profile) => {
                 let web_quota_available = desktop_web_usage_to_quota(&web_profile).is_some();
@@ -3430,7 +3483,7 @@ pub async fn refresh_account_quota(account_id: &str) -> Result<ClaudeAccount, St
             .as_ref()
             .is_some_and(token_is_expired)
     {
-        account = read_bound_cli_oauth_before_refresh(account_id).await?;
+        account = read_cli_oauth_before_refresh(account_id).await?;
         if account.auth_mode != ClaudeAuthMode::OAuth {
             return Ok(account);
         }
@@ -3446,7 +3499,7 @@ pub async fn refresh_account_quota(account_id: &str) -> Result<ClaudeAccount, St
         if account.auth_mode == ClaudeAuthMode::OAuth
             && result.as_ref().is_err_and(|error| error.contains("\"invalid_grant\""))
         {
-            account = read_bound_cli_oauth_before_refresh(account_id).await?;
+            account = read_cli_oauth_before_refresh(account_id).await?;
             if account.auth_mode != ClaudeAuthMode::OAuth {
                 return Ok(account);
             }
@@ -3454,12 +3507,14 @@ pub async fn refresh_account_quota(account_id: &str) -> Result<ClaudeAccount, St
                 return Ok(account);
             };
             if *newer != credentials {
+                let refresh_token_changed =
+                    credentials_refresh_token(newer) != credentials_refresh_token(&credentials);
                 credentials = newer.clone();
-                result = if token_is_expired(&credentials) {
-                    refresh_oauth_credentials(&credentials).await
-                } else {
-                    Ok(None)
-                };
+                if !token_is_expired(&credentials) {
+                    result = Ok(None);
+                } else if refresh_token_changed {
+                    result = refresh_oauth_credentials(&credentials).await;
+                }
             }
         }
         match result {

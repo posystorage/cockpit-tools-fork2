@@ -168,17 +168,23 @@ test("the fork validation bundle only waits for the packages the fork builds", (
   assert.match(body, /--fork-validation/);
 });
 
-test("1.4.2 release notes include each newly merged upstream release in order", () => {
-  const versions = ["1.4.2", "1.4.1", "1.4.0", "1.3.84", "1.3.83"];
-  const mapping = workflow.match(/"1[.]4[.]2"\)\s*RELEASE_VERSIONS=\(([^)]*)\)/);
-  assert.ok(mapping);
-  assert.equal(mapping[1], versions.map((version) => `"${version}"`).join(" "));
-  for (const file of ["CHANGELOG.md", "CHANGELOG.zh-CN.md"]) {
-    const changelog = fs.readFileSync(path.join(__dirname, "../..", file), "utf8");
-    const headings = [...changelog.matchAll(/^## \[([\d.]+)] - /gm)].map((match) => match[1]);
-    assert.deepEqual(headings.slice(0, versions.length), versions, file);
-  }
-});
+for (const versions of [
+  ["1.5.5", "1.5.3", "1.5.2", "1.5.1", "1.5.0"],
+  ["1.4.2", "1.4.1", "1.4.0", "1.3.84", "1.3.83"],
+]) {
+  test(`${versions[0]} release notes include each new changelog section in order`, () => {
+    const mapping = workflow.match(new RegExp(`"${versions[0].replaceAll(".", "[.]")}"\\)\\s*RELEASE_VERSIONS=\\(([^)]*)\\)`));
+    assert.ok(mapping);
+    assert.equal(mapping[1], versions.map((version) => `"${version}"`).join(" "));
+    for (const file of ["CHANGELOG.md", "CHANGELOG.zh-CN.md"]) {
+      const changelog = fs.readFileSync(path.join(__dirname, "../..", file), "utf8");
+      const headings = [...changelog.matchAll(/^## \[([\d.]+)] - /gm)].map((match) => match[1]);
+      const start = headings.indexOf(versions[0]);
+      assert.ok(start >= 0, file);
+      assert.deepEqual(headings.slice(start, start + versions.length), versions, file);
+    }
+  });
+}
 
 test("1.3.73 release notes include precisely the four new upstream releases", () => {
   const mapping = workflow.match(/"1[.]3[.]73"\)\s*RELEASE_VERSIONS=\(([^)]*)\)/);
@@ -208,4 +214,20 @@ test("1.3.82 release notes contain all seven newly merged upstream releases", ()
       assert.equal(changelog.split(`## [1.3.${minor}] -`).length - 1, 1, `${file}: 1.3.${minor}`);
     }
   }
+});
+
+test("Linux AppImage builds exclude host-graphics libwayland libraries", () => {
+  const linux = jobBody("build-linux", "finalize-legacy-latest");
+  assert.match(linux, /LINUXDEPLOY_EXCLUDED_LIBRARIES: libwayland-\*/);
+  assert.match(linux, /npx tauri build --ci --config src-tauri\/tauri\.prebuilt-frontend\.conf\.json/);
+
+  const packageJson = JSON.parse(
+    fs.readFileSync(path.join(__dirname, "../../package.json"), "utf8"),
+  );
+  const cliVersion = packageJson.devDependencies["@tauri-apps/cli"];
+  const [major, minor] = String(cliVersion).replace(/^\^/, "").split(".").map(Number);
+  assert.ok(
+    major > 2 || (major === 2 && minor >= 12),
+    `@tauri-apps/cli ${cliVersion} is too old to honor LINUXDEPLOY_EXCLUDED_LIBRARIES`,
+  );
 });

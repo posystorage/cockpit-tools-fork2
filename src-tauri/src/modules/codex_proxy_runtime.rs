@@ -442,11 +442,44 @@ pub async fn client_builder(
     account: &CodexAccount,
     builder: reqwest::ClientBuilder,
 ) -> Result<reqwest::ClientBuilder, String> {
+    client_builder_with_account_lookup(account, builder, false).await
+}
+
+pub(crate) async fn import_preview_client_builder(
+    account: &CodexAccount,
+    builder: reqwest::ClientBuilder,
+) -> Result<reqwest::ClientBuilder, String> {
+    client_builder_with_account_lookup(account, builder, true).await
+}
+
+async fn client_builder_with_account_lookup(
+    account: &CodexAccount,
+    builder: reqwest::ClientBuilder,
+    allow_unsaved_account: bool,
+) -> Result<reqwest::ClientBuilder, String> {
     if !codex_account_proxy::eligible(account) {
         return Ok(builder);
     }
     // Refresh the routing choice before applying caller defaults.
-    let current = load(&account.id).await?;
+    let current = if allow_unsaved_account
+        && super::codex_client_proxy::route_target(&account.id).is_none()
+    {
+        let account_id = account.id.clone();
+        let Some(current) = read_with_limit(
+            READS.clone(),
+            READ_QUEUE_TIMEOUT,
+            READ_TOTAL_TIMEOUT,
+            move || codex_account::load_account_checked(&account_id),
+        )
+        .await??
+        else {
+            return Ok(builder);
+        };
+        current
+    } else {
+        load_stored(&account.id).await?
+    };
+    ensure_account_proxy_state(&current).await?;
     if current.egress_proxy_disabled {
         return Ok(builder.no_proxy());
     }
@@ -493,6 +526,9 @@ async fn read_with_limit<T: Send + 'static>(
 }
 
 pub(crate) async fn load_stored(account_id: &str) -> Result<CodexAccount, String> {
+    if let Some(target) = super::antigravity_proxy::route_target(account_id) {
+        return Box::pin(super::antigravity_proxy::load_route(target)).await;
+    }
     if let Some(target) = super::codex_client_proxy::route_target(account_id) {
         return Box::pin(super::codex_client_proxy::load_route(target)).await;
     }
@@ -514,6 +550,7 @@ pub(crate) async fn stored_accounts() -> Result<Vec<CodexAccount>, String> {
 pub(crate) async fn ensure_account_proxy_state(account: &CodexAccount) -> Result<(), String> {
     if codex_account_proxy::eligible(account)
         && !account.egress_proxy_disabled
+        && !account.egress_proxy_client_defaults
         && !account
             .egress_proxy_url
             .as_deref()
@@ -658,7 +695,11 @@ async fn ensure_target(
             value,
         ));
         // Serialize final validation/publication with durable binding updates.
-        let token_lock = codex_account::codex_token_lock_for(account_id);
+        let token_lock = if super::antigravity_proxy::route_target(account_id).is_some() {
+            super::antigravity_proxy::route_lock(account_id)
+        } else {
+            codex_account::codex_token_lock_for(account_id)
+        };
         let _token_guard = token_lock.lock().await;
         let latest = load(account_id).await?;
         if codex_account_proxy::configured_url(&latest)?
@@ -678,11 +719,13 @@ async fn ensure_target(
         guard.complete();
         drop(state);
         drop(old);
-        super::codex_proxy_activity::attach_if_enabled(
-            account_id,
-            if super::codex_client_proxy::route_target(account_id).is_some() { "desktop" } else { "account" },
-            candidate.controller(),
-        );
+        if super::antigravity_proxy::route_target(account_id).is_none() {
+            super::codex_proxy_activity::attach_if_enabled(
+                account_id,
+                if super::codex_client_proxy::route_target(account_id).is_some() { "desktop" } else { "account" },
+                candidate.controller(),
+            );
+        }
         // The stable entry and its observation endpoint survive engine replacement;
         // restarting the API gateway here would interrupt unrelated active requests.
         return Ok(Some((candidate.proxy_url().to_string(), Some(candidate))));
@@ -716,7 +759,7 @@ pub(crate) async fn publish_client_binding(id: &str, value: Option<&str>, candid
         drop(state);
         drop(old);
     }
-    if let Some(controller) = controller {
+    if let Some(controller) = controller.filter(|_| super::antigravity_proxy::route_target(id).is_none()) {
         super::codex_proxy_activity::attach_if_enabled(id, "desktop", controller);
     }
     Ok(())
@@ -750,16 +793,20 @@ pub async fn save_binding_with_mode(
     input: Option<String>,
     disabled: bool,
 ) -> Result<CodexAccount, String> {
-    save_binding_with_policy(account_id, input, disabled, false).await
+    save_binding_with_policy(account_id, input, disabled, false, false).await
 }
 
 /// Explicit pool allocation must not overwrite a manual binding made while a
 /// candidate engine was starting. Recheck under the durable account token lock.
 pub(crate) async fn save_binding_if_unbound(account_id: String, input: String) -> Result<CodexAccount, String> {
-    save_binding_with_policy(account_id, Some(input), false, true).await
+    save_binding_with_policy(account_id, Some(input), false, true, false).await
 }
 
-async fn save_binding_with_policy(account_id: String, input: Option<String>, disabled: bool, require_unbound: bool) -> Result<CodexAccount, String> {
+pub async fn save_client_defaults(account_id: String) -> Result<CodexAccount, String> {
+    save_binding_with_policy(account_id, None, false, false, true).await
+}
+
+async fn save_binding_with_policy(account_id: String, input: Option<String>, disabled: bool, require_unbound: bool, client_defaults: bool) -> Result<CodexAccount, String> {
     if disabled && input.is_some() {
         return Err("PROXY_INVALID_URL".into());
     }
@@ -813,11 +860,12 @@ async fn save_binding_with_policy(account_id: String, input: Option<String>, dis
         let _write_reservation = write_reservation;
         if require_unbound {
             let current = codex_account::load_account(&account_id).ok_or("PROXY_ACCOUNT_NOT_FOUND")?;
-            if current.egress_proxy_url.is_some() || current.egress_proxy_disabled {
+            if current.egress_proxy_url.is_some() || current.egress_proxy_disabled || current.egress_proxy_client_defaults {
                 return Err("codex.proxyQuality.errors.bindingChanged".into());
             }
         }
-        codex_account::update_account_egress_proxy(&account_id, persisted, disabled)
+        if client_defaults { codex_account::update_account_client_proxy_defaults(&account_id) }
+        else { codex_account::update_account_egress_proxy(&account_id, persisted, disabled) }
     })
     .await?;
     // Publication is still under the token lock. Include starts that appeared during the
@@ -928,7 +976,8 @@ pub async fn invalidate_changed_bindings() {
         };
         let previous_signature = state.signature.clone();
         drop(state);
-        let account = if super::codex_client_proxy::route_target(&account_id).is_some() {
+        let account = if super::codex_client_proxy::route_target(&account_id).is_some()
+            || super::antigravity_proxy::route_target(&account_id).is_some() {
             match load(&account_id).await { Ok(account) => Some(account), Err(_) => continue }
         } else {
             tauri::async_runtime::spawn_blocking({

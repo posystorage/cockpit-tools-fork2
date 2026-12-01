@@ -7,7 +7,7 @@ const vm = require("node:vm");
 
 const source = readFileSync(join(__dirname, "session_resume.js"), "utf8");
 const threadId = "0dd5a489-92b1-4928-940d-56fc4e8541e2";
-const settings = { target: "specific", threadId, prompt: "Continue fixture" };
+const settings = { target: "specific", threadId, prompt: "Continue fixture", expectedTurn: null };
 
 function renderer(replies, visible = "visible") {
   const listeners = new Set();
@@ -27,6 +27,11 @@ function renderer(replies, visible = "visible") {
           receive({ data: { type: "mcp-response", hostId, message: {
             id: request.id, result: reply.result, error: reply.error,
           } } });
+          if (request.method === "turn/start" && reply.result?.turn?.id) {
+            receive({ data: { type: "mcp-notification", hostId, method: "turn/started",
+              params: { threadId, turn: reply.result.turn },
+            } });
+          }
         }
         return Promise.resolve();
       },
@@ -48,16 +53,21 @@ function renderer(replies, visible = "visible") {
 const read = (type, id = threadId) => ({
   method: "thread/read", result: { thread: { id, status: { type } } },
 });
+const turns = (id) => ({
+  method: "thread/turns/list", result: { data: id ? [{ id }] : [] },
+});
 
 test("selects recent activity and resumes the identified thread without sending", async () => {
   const client = renderer([
     { method: "thread/list", result: { data: [{ id: threadId }] } },
     read("notLoaded"),
     { ...read("idle"), method: "thread/resume" },
+    turns("last-turn"),
   ]);
   const result = await client.run("prepare", { target: "recentActivity" });
   assert.equal(result.status, "ready");
   assert.equal(result.threadId, threadId);
+  assert.equal(result.turn, "last-turn");
   assert.equal(client.methods[0].params.sortKey, "updated_at");
   assert.equal(client.methods[0].params.archived, false);
   assert.equal(client.methods[2].params.excludeTurns, true);
@@ -65,11 +75,11 @@ test("selects recent activity and resumes the identified thread without sending"
   assert.equal(client.listeners.size, 0);
 });
 
-test("a local idle thread gets exactly one route and a single prompt", async () => {
-  const client = renderer([read("idle"), { method: "turn/start", result: { turn: { id: "confirmed" } } }]);
-  assert.equal((await client.run("send", settings, threadId)).status, "submitted");
+test("a local idle thread gets exactly one route and a single confirmed prompt", async () => {
+  const client = renderer([read("idle"), turns(), { method: "turn/start", result: { turn: { id: "confirmed" } } }]);
+  assert.equal((await client.run("send", settings, threadId)).status, "started");
   assert.equal(client.routes[0].path, `/local/${threadId}`);
-  assert.equal(client.methods[1].params.input[0].text, settings.prompt);
+  assert.equal(client.methods[2].params.input[0].text, settings.prompt);
   assert.equal(client.listeners.size, 0);
 });
 
@@ -86,9 +96,17 @@ test("the send phase rechecks busy and mismatched thread replies", async () => {
 });
 
 test("an unconfirmed turn result is left uncertain, with one wire attempt", async () => {
-  const client = renderer([read("idle"), { method: "turn/start" }]);
+  const client = renderer([read("idle"), turns(), { method: "turn/start" }]);
   assert.equal((await client.run("send", settings, threadId)).status, "uncertain");
   assert.equal(client.methods.filter((request) => request.method === "turn/start").length, 1);
+});
+
+test("a newer turn prevents routing or sending the scheduled prompt", async () => {
+  const client = renderer([read("idle"), turns("newer-turn")]);
+  assert.equal((await client.run("send", settings, threadId)).status, "changed");
+  assert.equal(client.routes.length, 0);
+  assert.equal(client.methods.length, 2);
+  assert.equal(client.listeners.size, 0);
 });
 
 test("a hidden window makes no requests and a missing session is not substituted", async () => {
@@ -104,7 +122,7 @@ test("previous desktop selection never falls back to a different session", async
   const missing = renderer([]);
   assert.equal((await missing.run("prepare", mode, null)).status, "missingThread");
   assert.equal(missing.methods.length, 0);
-  const retained = renderer([read("idle")]);
+  const retained = renderer([read("idle"), turns()]);
   const prepared = await retained.run("prepare", mode, threadId);
   assert.equal(prepared.threadId, threadId);
   assert.equal(prepared.status, "ready");

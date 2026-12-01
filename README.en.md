@@ -17,11 +17,15 @@ Disclaimer: this fork is intended only for personal research, learning, and loca
 
 ---
 
-A **universal AI IDE account management tool**, currently supporting **Antigravity IDE**, **Codex**, **GitHub Copilot**, **Windsurf**, **Kiro**, **Cursor**, **Grok CLI**, **CodeBuddy**, **CodeBuddy CN**, **Qoder**, **Trae**, **TraeWork**, **Trae CN**, **TraeWork CN**, **Zed**, and **ZCode**, with multi-instance parallel workflows.
+A **universal AI IDE account management tool**, currently supporting **Antigravity IDE**, **Codex**, **GitHub Copilot**, **Windsurf**, **Kiro**, **Cursor**, **Grok CLI**, **CodeBuddy**, **CodeBuddy CN**, **Qoder**, **Qoder CN**, **Trae**, **TraeWork**, **Trae CN**, **TraeWork CN**, **Zed**, **ZCode**, and **WorkBuddy AI**, with multi-instance parallel workflows.
 
 > Designed to help users efficiently manage multiple AI IDE accounts, this tool supports one-click switching, quota monitoring, wake-up tasks, and multi-instance parallel runs, helping you fully utilize resources from different accounts.
 
-**Features**: One-click Switch · Multi-account Management · Multi-instance · Quota Monitoring · Wake-up Tasks · Plugin Integration · GitHub Copilot Management · Windsurf Management · Kiro Management · Cursor Management · Grok CLI Management · CodeBuddy Management · CodeBuddy CN Management · Qoder Management · Trae Suite Management · Zed Management · ZCode Management
+**Features**: One-click Switch · Multi-account Management · Multi-instance · Quota Monitoring · Wake-up Tasks · Plugin Integration · GitHub Copilot Management · Windsurf Management · Kiro Management · Cursor Management · Grok CLI Management · CodeBuddy Management · CodeBuddy CN Management · Qoder / Qoder CN Management · Trae Suite Management · Zed Management · ZCode Management
+
+**WorkBuddy AI** (macOS and Windows) supports browser sign-in, import from the desktop app or JSON, credit balance, and desktop account switching.
+
+**T3 Code** offers one overview for linked provider accounts. Add, remove, or set a default account and check its subscription and available quota. When T3 Code is running, the composer can show the current account's quota.
 
 **Languages**: Supports 18 languages
 
@@ -326,7 +330,7 @@ To switch the Antigravity desktop app and the `agy` CLI that shares its system c
 ```
 
 - `runtime_target: "antigravity"`: reuses desktop authentication rules; version 2.0 and later write the system credential and synchronize the desktop fallback file `~/.gemini/jetski-standalone-oauth-token` and the initialized `agy` session. Credential files preserve `id_token` and use `0600` permissions on Unix. Older desktop App versions write local SQLite login state. The current account, default-instance binding and switch notification are updated only after the credential and fallback writes succeed. A fallback synchronization failure explicitly reports that the system credential was written and asks you to retry.
-- `launch_on_switch`: only supported with `"antigravity"`, defaults to `false`; the client is neither closed nor started, and a running desktop app may use the new account on its next start. Explicit `true` uses the same close/write/relaunch flow as the desktop UI. Omit this field for IDE requests to keep using existing settings.
+- `launch_on_switch`: only supported with `"antigravity"`. The default `false` leaves clients running as is, and a running desktop app may pick up the account on its next start. Explicit `true` starts or restarts only the desktop app. IDE requests use the saved implicit launch preference and seamless-switch setting.
 - `request_id`: optional; when supplied, receives the corresponding `response.success` or `response.error`. Unsupported targets, credential-write failures and concurrent desktop switches return errors instead of success. A launch failure after a successful credential switch is explicitly reported as a launch error. Invalid targets return `WS_SWITCH_TARGET_INVALID`; supplying a launch policy for an IDE request returns `WS_SWITCH_LAUNCH_POLICY_INVALID`. Concurrent desktop switches return `ANTIGRAVITY_SWITCH_BUSY`, and account-preparation timeouts return `ANTIGRAVITY_SWITCH_PREPARATION_TIMEOUT`.
 - `ANTIGRAVITY_SWITCH_STATE_SAVE_FAILED` means the client credential changed but saving Tools' current-account state failed; retry the switch. A shared sign-in updates the default bindings for both clients.
 
@@ -434,17 +438,44 @@ npm run tauri dev
 npm run tauri build
 ```
 
+### Command line
+
+The Linux CLI archives are available from [upstream releases](https://github.com/jlcodes99/cockpit-tools/releases). This fork's draft builds package Windows and macOS only. To use the upstream CLI, choose the `x86_64` or `aarch64` `cockpit-cli_<version>_linux_<architecture>.tar.gz`, extract it, and run `./cockpit-cli list codex --json`. The CLI requires the system OpenSSL 3 runtime and runs without a desktop environment.
+
+You can also run it from source. Scripts can read JSON from stdout with `--json` and check the nonzero exit code and stderr on failure.
+
+```bash
+cargo run --locked --package cockpit-cli -- list codex --json
+cargo run --locked --package cockpit-cli -- switch codex "your-account-id" --json
+cargo run --locked --package cockpit-cli -- switch cursor "your-account-id" --json
+```
+
+#### Account automation
+
+Run these commands as the same user on the machine running a Cockpit Tools desktop app with a matching automation protocol version. If you use a development profile or custom data directory, point the CLI at that same configuration. The Codex API Service can stay off.
+
+```bash
+cockpit-cli account platforms --json
+cockpit-cli account list codex --json
+cockpit-cli account quota codex "account-id" --json
+cockpit-cli account quota codex "account-id" --refresh --json
+cockpit-cli account switch cursor "account-id" --json
+cockpit-cli api-service members --json
+cockpit-cli api-service add "codex-account-id" --json
+cockpit-cli api-service remove "service-member-account-id" --json
+```
+
+- `account platforms` lists all platform IDs. `account list` returns account IDs, display details, original plan names, and tags. Use an exact account ID from the selected platform for quota and switching.
+- `account quota` reads saved quota data. Use `--refresh` for accounts that support live refresh. The response has a `quota.status` of `available`, `stale`, `failed`, or `unavailable`. The fields in `quota.data` depend on the platform.
+- `account switch` runs the platform's default-client switch, which may start or restart that client. For Codex and Antigravity Desktop, the automation command applies credentials without launching. Grok returns `account_profile_prepared` when it prepares an isolated account directory. Check `warnings` or the error code for issues with follow-up operations.
+- `api-service members` returns the global member list with member and source IDs, routing mode, and paused status. `add` adds saved Codex accounts under the existing local access rules and reports added IDs and skip reasons. `remove` takes the member's `accountId`, reports the IDs it removed, and keeps the saved accounts.
+- The new commands write JSON to stdout. Use `--json` for compact, single-line output. Failures use a nonzero exit code and stderr. The original top-level `list` and `switch` retain their existing standalone platform support.
+
 ---
 
 ## Star History
 
 [![Star History Chart](https://api.star-history.com/svg?repos=jlcodes99/cockpit-tools&type=Date)](https://star-history.com/#jlcodes99/cockpit-tools&Date)
-
----
-
-## Community
-
-Newly created Telegram chat group: [Join the group](https://t.me/+Y8gMv4SlZUU2MWY1)
 
 ---
 

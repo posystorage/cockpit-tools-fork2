@@ -29,6 +29,9 @@ The 1.3.82 upgrade aggregates exactly 1.3.82, 1.3.81, 1.3.80, 1.3.79, 1.3.78,
 1.3.77 and 1.3.76, including the fork adaptation in the 1.3.82 section. The
 1.3.75 baseline is not repeated in the new draft release notes.
 The 1.4.2 upgrade includes 1.4.2, 1.4.1, 1.4.0, 1.3.84 and 1.3.83.
+The 1.5.5 upgrade includes changelog sections 1.5.5, 1.5.3, 1.5.2, 1.5.1
+and 1.5.0. Upstream has no separate 1.5.4 changelog section; its release
+notes duplicate the changes covered by 1.5.3.
 
 ## Draft builds
 

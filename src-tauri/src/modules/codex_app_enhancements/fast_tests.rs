@@ -24,6 +24,7 @@ fn live_quota_condition_requires_valid_minified_locals() {
 
 struct Options {
     api_service: bool,
+    managed_api_quota: bool,
     native_fast: bool,
     native_predictions: bool,
     api_key_auth_verified: bool,
@@ -38,6 +39,7 @@ struct Options {
     current_layout: bool,
     live_rspack: bool,
     debugger_error: bool,
+    live_speed_contract: Option<bool>,
     preload_first: bool,
     profile_dir: PathBuf,
     draft_snapshot: Option<Value>,
@@ -65,6 +67,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             api_service: false,
+            managed_api_quota: false,
             native_fast: true,
             native_predictions: false,
             api_key_auth_verified: true,
@@ -79,6 +82,7 @@ impl Default for Options {
             current_layout: false,
             live_rspack: false,
             debugger_error: false,
+            live_speed_contract: None,
             preload_first: false,
             profile_dir: PathBuf::new(),
             draft_snapshot: None,
@@ -139,6 +143,7 @@ async fn start(options: Options) -> Running {
     let startup = options.startup.clone();
     let profile_dir = options.profile_dir.clone();
     let api_service = options.api_service;
+    let managed_api_quota = options.managed_api_quota;
     let native_fast = options.native_fast;
     let native_predictions = options.native_predictions;
     let api_key_auth_verified = options.api_key_auth_verified;
@@ -190,34 +195,32 @@ async fn start(options: Options) -> Running {
                     }
                     json!({})
                 }
+                "Runtime.addBinding" | "Runtime.removeBinding" | "Runtime.releaseObjectGroup"
+                | "Debugger.enable" | "Debugger.disable" | "Debugger.setBreakpointOnFunctionCall"
+                    if options.live_speed_contract == Some(true) => json!({}),
                 "Runtime.evaluate" => {
                     let expression = message["params"]["expression"].as_str().unwrap();
+                    if expression.starts_with("window.__cockpitServiceTierLive.target(") {
+                        let reply = json!({"id":message["id"],"result":{"result":{"type":"function","objectId":"native-speed-target"}}});
+                        socket.send(Message::Text(reply.to_string().into())).await.unwrap();
+                        continue;
+                    }
                     let value = if expression == "location.href" {
                         json!("app://-/index.html")
-                    } else if expression == "window.__cockpitQuotaCompat.prepareLiveQuotaGate()" {
-                        if options.current_layout {
-                            json!({"ok":false,"reason":"quota-restart-required"})
-                        } else if options.live_rspack {
-                            let locations = ["543778.abc", "634303.def"].map(|chunk| json!({
-                                "url":format!("app://-/assets/async/{chunk}.js"),
-                                "lineNumber":0,"columnNumber":42,"hardVariable":"reserve","guardVariable":"usage",
-                                "host":"host","thread":"thread","provider":"providers","props":"props","scope":"scope","settings":"settings"
-                            }));
-                            json!({"ok":true,"rspackPlans":locations})
+                    } else if expression.ends_with("window.__cockpitServiceTierLive.prepare()") {
+                        if options.live_speed_contract == Some(true) {
+                            json!({"state":"ready","bindings":["w","X"]})
                         } else {
-                            json!({"ok":true,"plan":{
-                            "url":if options.live_plan_invalid { "https://example.test/assets/app-primary-mock.js" } else { "app://-/assets/app-primary-mock.js" },
-                            "lineNumber":12,"columnNumber":34,"hardVariable":"Ct","guardVariable":"vn",
-                                "bannerLocations":[
-                                    {"url":"app://-/assets/app-initial-mock.js","lineNumber":2,"columnNumber":3,"usageVariable":"usage"},
-                                    {"url":"app://-/assets/app-primary-mock.js","lineNumber":4,"columnNumber":5,"usageVariable":"quota"}
-                                ]
-                            }})
+                            json!({"state":"unsupported"})
                         }
-                    } else if expression
-                        .starts_with("window.__cockpitQuotaCompat.installLiveQuotaGuard(")
-                    {
-                        json!({"ok":true})
+                    } else if expression == "window.__cockpitServiceTierLive.arm()" {
+                        let event = json!({"method":"Runtime.bindingCalled","params":{
+                            "name":service_tier_live::NOTICE,"payload":"active","executionContextId":1,
+                        }});
+                        socket.send(Message::Text(event.to_string().into())).await.unwrap();
+                        json!(true)
+                    } else if expression == "window.__cockpitQuotaState.install()" {
+                        json!({"ok":!options.live_plan_invalid,"reason":"quota-http-boundary-unavailable"})
                     } else if expression == "window.__cockpitServiceRspack.verifyRequestedDocument()" {
                         json!({"ok":true,"predictions":{"ok":true}})
                     } else if let Some(nonce) = argument(expression, "prepareHandoff") {
@@ -336,8 +339,7 @@ async fn start(options: Options) -> Running {
                     json!({"breakpointId":if options.live_rspack {message["params"]["urlRegex"].as_str().unwrap()} else {"live-quota"}})
                 }
                 _ => {
-                    // This simulated modern client deliberately has no
-                    // Debugger or live-edit protocol implementation.
+                    // Only the supported fixture can attach to native speed.
                     error = Some(json!({"code":-32601,"message":"Method not found"}));
                     json!({})
                 }
@@ -397,6 +399,7 @@ async fn start(options: Options) -> Running {
                 quota_compat,
                 api_key_auth_verified,
                 api_service,
+                managed_api_quota,
                 preload_first,
                 startup,
                 stop_rx,
@@ -412,6 +415,7 @@ async fn start(options: Options) -> Running {
                 quota_compat,
                 api_key_auth_verified,
                 api_service,
+                managed_api_quota,
                 preload_first,
                 startup,
                 stop_rx,
@@ -538,8 +542,8 @@ async fn api_service_fallback_waits_without_automatic_reload() {
     assert_safe_protocol(&calls);
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
 #[tokio::test]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 async fn api_service_public_entry_uses_current_page_on_supported_platforms() {
     for quota_compat in [false, true] {
         let mut runtime = start(Options {
@@ -713,6 +717,37 @@ async fn fresh_bound_oauth_predictions_preflight_without_fast_and_respect_the_dr
     assert_eq!(methods(&calls, "Page.addScriptToEvaluateOnNewDocument"), 1);
     assert_eq!(expressions(&calls, "window.__cockpitStartupGuard.reload()"), 2);
     assert_safe_protocol(&calls);
+}
+
+#[tokio::test]
+async fn rspack_native_speed_activates_and_detaches_without_reloading() {
+    let mut runtime = start(Options {
+        live_rspack: true,
+        live_speed_contract: Some(true),
+        ..Options::default()
+    }).await;
+    assert_eq!(
+        runtime.notice("speed", Some("native-speed-menu-live")).await["state"],
+        "active"
+    );
+    assert_eq!(runtime.navigations.load(Ordering::Acquire), 0);
+    let calls = runtime.finish(false).await;
+    assert_eq!(methods(&calls, "Debugger.setBreakpointOnFunctionCall"), 2);
+    assert_eq!(methods(&calls, "Debugger.disable"), 1);
+    assert_eq!(methods(&calls, "Page.reload"), 0);
+    assert_eq!(methods(&calls, "Debugger.pause"), 0);
+}
+
+#[tokio::test]
+async fn rspack_native_speed_leaves_the_page_open_when_the_contract_changes() {
+    let mut runtime = start(Options {
+        live_rspack: true,
+        live_speed_contract: Some(false),
+        ..Options::default()
+    }).await;
+    runtime.notice("speed", Some("speed-contract-unsupported")).await;
+    assert_eq!(runtime.navigations.load(Ordering::Acquire), 0);
+    assert_safe_protocol(&runtime.finish(false).await);
 }
 
 #[tokio::test]
@@ -1688,6 +1723,7 @@ async fn disabled_and_stopped_sessions_do_not_connect() {
         false,
         false,
         false,
+        false,
         None,
         receiver,
         None,
@@ -1702,6 +1738,7 @@ async fn disabled_and_stopped_sessions_do_not_connect() {
         false,
         true,
         true,
+        false,
         false,
         false,
         None,
@@ -1941,6 +1978,6 @@ async fn page_worker_waits_for_browser_completion_before_replacing_its_owner() {
 
 #[test]
 fn automatic_fast_does_not_supply_catalog_fallbacks() {
-    let runtime = bootstrap(true, false, false, true, false, "catalog-test", None);
+    let runtime = bootstrap(true, false, false, true, false, false, "catalog-test", None);
     assert!(!runtime.contains("serviceTierFallbacks"));
 }

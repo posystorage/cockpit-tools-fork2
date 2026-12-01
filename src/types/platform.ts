@@ -15,7 +15,9 @@ export type PlatformId =
   | 'codebuddy'
   | 'codebuddy_cn'
   | 'qoder'
+  | 'qoder_cn'
   | 'zcode'
+  | 't3code'
   | 'trae'
   | 'trae_solo'
   | 'trae_cn'
@@ -30,6 +32,7 @@ export const ALL_PLATFORM_IDS: PlatformId[] = [
   'codex_api_service',
   'antigravity',
   'antigravity_ide',
+  't3code',
   'zed',
   'github-copilot',
   'windsurf',
@@ -39,6 +42,7 @@ export const ALL_PLATFORM_IDS: PlatformId[] = [
   'codebuddy',
   'codebuddy_cn',
   'qoder',
+  'qoder_cn',
   'zcode',
   'trae',
   'trae_solo',
@@ -81,7 +85,9 @@ export const PLATFORM_PAGE_MAP: Record<PlatformId, Page> = {
   codebuddy: 'codebuddy',
   codebuddy_cn: 'codebuddy-cn',
   qoder: 'qoder',
+  qoder_cn: 'qoder-cn',
   zcode: 'zcode',
+  t3code: 't3code',
   trae: 'trae',
   trae_solo: 'trae-solo',
   trae_cn: 'trae-cn',

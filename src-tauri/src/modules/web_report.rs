@@ -135,6 +135,10 @@ fn build_service_refresh_policies(cfg: &super::config::UserConfig) -> Vec<Servic
             interval_minutes: cfg.qoder_auto_refresh_minutes,
         },
         ServiceRefreshPolicy {
+            key: "qoder_cn",
+            interval_minutes: cfg.qoder_cn_auto_refresh_minutes,
+        },
+        ServiceRefreshPolicy {
             key: "trae",
             interval_minutes: cfg.trae_auto_refresh_minutes,
         },
@@ -200,6 +204,9 @@ async fn run_refresh_for_service(policy: ServiceRefreshPolicy) -> Result<(), Str
             .await
             .map(|_| ()),
         "qoder" => super::qoder_oauth::refresh_all_accounts_from_openapi()
+            .await
+            .map(|_| ()),
+        "qoder_cn" => super::qoder_oauth::refresh_all_cn_accounts_from_openapi()
             .await
             .map(|_| ()),
         "trae" => super::trae_account::refresh_tokens_for_platform(
@@ -697,7 +704,8 @@ fn build_report_rows() -> Vec<ReportRow> {
         "CodeBuddy CN",
         super::codebuddy_cn_account::list_accounts(),
     );
-    append_qoder_rows(&mut rows);
+    append_qoder_rows(&mut rows, "Qoder", super::qoder_account::list_accounts());
+    append_qoder_rows(&mut rows, "Qoder CN", super::qoder_native::list_accounts());
     append_trae_rows(&mut rows);
     append_workbuddy_rows(&mut rows);
     append_zed_rows(&mut rows);
@@ -1316,10 +1324,22 @@ fn append_kiro_rows(rows: &mut Vec<ReportRow>) {
     }
 }
 
-fn append_qoder_rows(rows: &mut Vec<ReportRow>) {
-    let accounts = super::qoder_account::list_accounts();
+fn append_qoder_rows(
+    rows: &mut Vec<ReportRow>,
+    service: &str,
+    accounts: Vec<crate::models::qoder::QoderAccount>,
+) {
     for account in accounts {
-        let account_name = account.email.clone();
+        let account_name = [
+            Some(account.email.as_str()),
+            account.display_name.as_deref(),
+            account.user_id.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|value| !value.trim().is_empty())
+        .unwrap_or(account.id.as_str())
+        .to_string();
         let mut roots: Vec<&Value> = Vec::new();
         if let Some(raw) = account.auth_credit_usage_raw.as_ref() {
             roots.push(raw);
@@ -1335,6 +1355,7 @@ fn append_qoder_rows(rows: &mut Vec<ReportRow>) {
         let mut pushed = 0usize;
         pushed += push_qoder_bucket_row(
             rows,
+            service,
             &account_name,
             &roots,
             &[&["userQuota"], &["user_quota"]],
@@ -1344,6 +1365,7 @@ fn append_qoder_rows(rows: &mut Vec<ReportRow>) {
         );
         pushed += push_qoder_bucket_row(
             rows,
+            service,
             &account_name,
             &roots,
             &[&["addOnQuota"], &["addonQuota"], &["add_on_quota"]],
@@ -1360,7 +1382,7 @@ fn append_qoder_rows(rows: &mut Vec<ReportRow>) {
                         .credits_usage_percent
                         .unwrap_or((used / total) * 100.0);
                     rows.push(make_row(
-                        "Qoder",
+                        service,
                         &account_name,
                         "Credits",
                         &format!(
@@ -1379,7 +1401,7 @@ fn append_qoder_rows(rows: &mut Vec<ReportRow>) {
             }
 
             rows.push(make_row(
-                "Qoder",
+                service,
                 &account_name,
                 "Usage",
                 "-",
@@ -1397,6 +1419,7 @@ fn append_qoder_rows(rows: &mut Vec<ReportRow>) {
 
 fn push_qoder_bucket_row(
     rows: &mut Vec<ReportRow>,
+    service: &str,
     account_name: &str,
     roots: &[&Value],
     bucket_paths: &[&[&str]],
@@ -1473,7 +1496,7 @@ fn push_qoder_bucket_row(
     }
 
     rows.push(make_row(
-        "Qoder",
+        service,
         account_name,
         metric,
         &used_text,
@@ -1936,7 +1959,7 @@ fn append_trae_rows(rows: &mut Vec<ReportRow>) {
     }
 }
 
-fn pick_preferred_trae_pack<'a>(usage_raw: Option<&'a Value>) -> Option<&'a Value> {
+pub(super) fn pick_preferred_trae_pack<'a>(usage_raw: Option<&'a Value>) -> Option<&'a Value> {
     let packs = get_nested_value(usage_raw?, &["user_entitlement_pack_list"])?.as_array()?;
     let priority = [6.0_f64, 4.0, 1.0, 9.0, 8.0, 0.0];
 
@@ -1961,7 +1984,7 @@ fn pick_preferred_trae_pack<'a>(usage_raw: Option<&'a Value>) -> Option<&'a Valu
     packs.first()
 }
 
-fn pick_trae_pack_reset(pack: &Value) -> Option<String> {
+pub(super) fn pick_trae_pack_reset(pack: &Value) -> Option<String> {
     let raw = pick_first_number(pack, &[&["entitlement_base_info", "end_time"]])?;
     if raw <= 0.0 {
         return None;
@@ -2019,7 +2042,7 @@ fn append_copilot_snapshot_rows(
     count
 }
 
-fn get_copilot_snapshot<'a>(snapshots: &'a Value, key: &str) -> Option<&'a Value> {
+pub(super) fn get_copilot_snapshot<'a>(snapshots: &'a Value, key: &str) -> Option<&'a Value> {
     if matches!(key, "premium_models" | "premium_interactions") {
         return get_nested_value(snapshots, &["premium_models"])
             .or_else(|| get_nested_value(snapshots, &["premium_interactions"]));
@@ -2057,7 +2080,7 @@ fn pick_copilot_reset_text(reset_unix: Option<i64>, reset_iso: Option<&str>) -> 
         .unwrap_or_else(|| "-".to_string())
 }
 
-fn extract_codebuddy_resources(account: &CodebuddyAccount) -> Vec<&serde_json::Map<String, Value>> {
+pub(super) fn extract_codebuddy_resources(account: &CodebuddyAccount) -> Vec<&serde_json::Map<String, Value>> {
     let mut out = Vec::new();
 
     if let Some(quota_raw) = account.quota_raw.as_ref() {
@@ -2093,7 +2116,7 @@ fn extract_codebuddy_resources(account: &CodebuddyAccount) -> Vec<&serde_json::M
     out
 }
 
-fn extract_workbuddy_resources(account: &WorkbuddyAccount) -> Vec<&serde_json::Map<String, Value>> {
+pub(super) fn extract_workbuddy_resources(account: &WorkbuddyAccount) -> Vec<&serde_json::Map<String, Value>> {
     let mut out = Vec::new();
 
     if let Some(quota_raw) = account.quota_raw.as_ref() {
@@ -2151,7 +2174,7 @@ fn parse_numeric_text(value: Option<&str>) -> Option<f64> {
     value.and_then(|raw| raw.trim().parse::<f64>().ok())
 }
 
-fn pick_number_in_item(item: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<f64> {
+pub(super) fn pick_number_in_item(item: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<f64> {
     for key in keys {
         if let Some(value) = item.get(*key).and_then(as_f64) {
             return Some(value);
@@ -2160,7 +2183,7 @@ fn pick_number_in_item(item: &serde_json::Map<String, Value>, keys: &[&str]) -> 
     None
 }
 
-fn pick_string_in_item(item: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<String> {
+pub(super) fn pick_string_in_item(item: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<String> {
     for key in keys {
         if let Some(value) = item.get(*key).and_then(Value::as_str) {
             let trimmed = value.trim();
@@ -2172,7 +2195,7 @@ fn pick_string_in_item(item: &serde_json::Map<String, Value>, keys: &[&str]) -> 
     None
 }
 
-fn compute_cursor_used_percent_from_amount(raw_usage: &Value) -> Option<f64> {
+pub(super) fn compute_cursor_used_percent_from_amount(raw_usage: &Value) -> Option<f64> {
     let used = pick_first_number(
         raw_usage,
         &[
@@ -2199,7 +2222,7 @@ fn compute_cursor_used_percent_from_amount(raw_usage: &Value) -> Option<f64> {
     Some((used / limit) * 100.0)
 }
 
-fn pick_first_number(value: &Value, paths: &[&[&str]]) -> Option<f64> {
+pub(super) fn pick_first_number(value: &Value, paths: &[&[&str]]) -> Option<f64> {
     for path in paths {
         if let Some(parsed) = get_nested_value(value, path).and_then(as_f64) {
             return Some(parsed);
@@ -2208,7 +2231,7 @@ fn pick_first_number(value: &Value, paths: &[&[&str]]) -> Option<f64> {
     None
 }
 
-fn pick_first_string(value: &Value, paths: &[&[&str]]) -> Option<String> {
+pub(super) fn pick_first_string(value: &Value, paths: &[&[&str]]) -> Option<String> {
     for path in paths {
         if let Some(text) = get_nested_value(value, path).and_then(Value::as_str) {
             let trimmed = text.trim();

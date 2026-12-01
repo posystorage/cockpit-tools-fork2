@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useState } from 'react';
-import { ChevronRight, Crosshair } from 'lucide-react';
+import { ChevronRight, Crosshair, Plug, RefreshCw, Sparkles, Terminal } from 'lucide-react';
 import { PlatformOverviewTabsHeader, PlatformOverviewTab } from '../components/platform/PlatformOverviewTabsHeader';
 import { WorkbuddyInstancesContent } from './WorkbuddyInstancesPage';
 import { useWorkbuddyAccountStore } from '../stores/useWorkbuddyAccountStore';
+import * as codexService from '../services/codexService';
 import * as workbuddyService from '../services/workbuddyService';
+import { emitAccountsChanged } from '../utils/accountSyncEvents';
 import { syncWorkbuddyToCodebuddyCn } from '../services/codebuddyCnService';
 import {
   WorkbuddyAccount,
@@ -19,12 +21,17 @@ import { CodebuddySessionManager } from '../components/codebuddy/CodebuddySessio
 import { CodebuddySuiteAccountsSharedView, type CodebuddySuiteAccountsPlatformConfig } from '../components/codebuddy-suite/CodebuddySuiteAccountsSharedView';
 import { compareCurrentAccountFirst } from '../utils/currentAccountSort';
 import { WorkbuddyCreditsDialog, WorkbuddyCreditsSummary } from '../components/codebuddy-suite/WorkbuddyCredits';
-import { getWorkbuddyCredits } from '../utils/workbuddyCredits';
+import { getWorkbuddyCredits, getWorkbuddyExpiringCredits, hasWorkbuddyExpiringCredits } from '../utils/workbuddyCredits';
 import {
   subscribeWorkbuddyProbeStatus,
 } from '../utils/workbuddyProbeStatus';
+import {
+  refreshWorkbuddyLogLimits,
+  subscribeWorkbuddyLogLimits,
+} from '../utils/workbuddyLogLimits';
 import { WorkbuddyProbeNotice } from '../components/workbuddy/WorkbuddyProbeNotice';
 import { WorkbuddyModelProbeModal } from '../components/workbuddy/WorkbuddyModelProbeModal';
+import { WorkbuddyCodexNativeModal } from '../components/workbuddy/WorkbuddyCodexNativeModal';
 
 const WORKBUDDY_FLOW_NOTICE_COLLAPSED_KEY = 'agtools.workbuddy.flow_notice_collapsed';
 
@@ -89,14 +96,26 @@ const workbuddyPlatformConfig: CodebuddySuiteAccountsPlatformConfig<WorkbuddyAcc
 export function WorkbuddyAccountsPage() {
   const [activeTab, setActiveTab] = useState<PlatformOverviewTab>('overview');
   const [creditAccountId, setCreditAccountId] = useState<string | null>(null);
+  const [codexBindingId, setCodexBindingId] = useState<string | null>(null);
+  const [nativeCodexOpen, setNativeCodexOpen] = useState(false);
+  const [nativeCodexAccountId, setNativeCodexAccountId] = useState<string | null>(null);
   const [probeOpen, setProbeOpen] = useState(false);
   const [probeAccountId, setProbeAccountId] = useState<string | null>(null);
   const [selectedAccountIds, setSelectedAccountIds] = useState<string[]>([]);
   const [probeVersion, setProbeVersion] = useState(0);
   const store = useWorkbuddyAccountStore();
 
-  // 探测结果变化时刷新卡片上的受限标识
-  useEffect(() => subscribeWorkbuddyProbeStatus(() => setProbeVersion((v) => v + 1)), []);
+  // 探测结果或客户端日志限流变化时刷新卡片上的受限标识
+  useEffect(() => {
+    const bump = () => setProbeVersion((v) => v + 1);
+    const unsubProbe = subscribeWorkbuddyProbeStatus(bump);
+    const unsubLog = subscribeWorkbuddyLogLimits(bump);
+    void refreshWorkbuddyLogLimits();
+    return () => {
+      unsubProbe();
+      unsubLog();
+    };
+  }, []);
 
   // 恢复时间过后自动复测：确认恢复则在卡片提示后标注「已恢复」
   useWorkbuddyProbeAutoRecheck(store.accounts);
@@ -136,6 +155,29 @@ export function WorkbuddyAccountsPage() {
     getDisplayEmail: (account) => getWorkbuddyAccountDisplayEmail(account),
   });
 
+  const handleExposeToCodex = async (account: WorkbuddyAccount) => {
+    if (codexBindingId) return;
+    setCodexBindingId(account.id);
+    try {
+      await codexService.addCodexAccountFromWorkbuddy(account.id);
+      await emitAccountsChanged({ platformId: 'codex', reason: 'import' });
+      page.setMessage({
+        text: page.t('common.shared.exposeToCodex.success', '已接入 Codex'),
+        tone: 'success',
+      });
+    } catch (error) {
+      console.error('[WorkBuddy] expose to Codex failed:', error);
+      page.setMessage({
+        text: page.t('common.shared.exposeToCodex.failed', '接入 Codex 失败：{{error}}', {
+          error: String(error).replace(/^Error:\s*/, ''),
+        }),
+        tone: 'error',
+      });
+    } finally {
+      setCodexBindingId(null);
+    }
+  };
+
   const accountsForInstances = useMemo(
     () =>
       [...store.accounts].sort((a, b) => {
@@ -155,7 +197,11 @@ export function WorkbuddyAccountsPage() {
       if (account.enterprise_id) return null;
       const credits = getWorkbuddyCredits(account);
       return credits.left == null ? null : (
-        <WorkbuddyCreditsSummary credits={credits} onDetails={() => setCreditAccountId(account.id)} />
+        <WorkbuddyCreditsSummary
+          credits={credits}
+          account={account}
+          onDetails={() => setCreditAccountId(account.id)}
+        />
       );
     },
     renderQuotaAction: (account) => account.enterprise_id ? null : (
@@ -165,21 +211,66 @@ export function WorkbuddyAccountsPage() {
     ),
     // 每张卡片操作栏里的探测入口：点一下直接带上该账号打开探测弹窗
     renderCardActionExtra: (account) => (
-      <button
-        type="button"
-        className="card-action-btn"
-        onClick={() => {
-          setProbeAccountId(account.id);
-          setProbeOpen(true);
-        }}
-        title={page.t('workbuddy.modelProbe.title', '探测模型可用性')}
-      >
-        <Crosshair size={14} />
-      </button>
+      <>
+        <button
+          type="button"
+          className="card-action-btn"
+          disabled={codexBindingId !== null}
+          aria-busy={codexBindingId === account.id}
+          aria-label={page.t('workbuddy.exposeToCodex.textOnlyAction', '接入 Codex（纯文本）')}
+          onClick={() => { void handleExposeToCodex(account); }}
+          title={page.t('workbuddy.exposeToCodex.textOnlyTitle', '旧式 Native ACP 仅支持纯文本；需要读写文件和运行命令，请使用「Codex 工具桥」')}
+        >
+          {codexBindingId === account.id
+            ? <RefreshCw size={14} className="loading-spinner" aria-hidden="true" />
+            : <Plug size={14} aria-hidden="true" />}
+        </button>
+        <button
+          type="button"
+          className="card-action-btn"
+          onClick={() => { setNativeCodexAccountId(account.id); setNativeCodexOpen(true); }}
+          aria-label={page.t('workbuddy.nativeCodex.open', 'Codex 工具桥')}
+          title={page.t('workbuddy.nativeCodex.title', 'WorkBuddy → Codex 原生工具桥')}
+        >
+          <Terminal size={14} aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          className="card-action-btn"
+          onClick={() => {
+            setProbeAccountId(account.id);
+            setProbeOpen(true);
+          }}
+          title={page.t('workbuddy.modelProbe.title', '探测模型可用性')}
+        >
+          <Crosshair size={14} />
+        </button>
+      </>
     ),
+    // 卡片底部「包含即将到期的积分」提示（24h 内已由右上角精确徽章展示时避免重复）
+    renderCardFooterHint: (account) => {
+      if (
+        account.enterprise_id ||
+        !hasWorkbuddyExpiringCredits(account) ||
+        getWorkbuddyExpiringCredits(account).total > 0
+      ) {
+        return null;
+      }
+      return (
+        <button
+          type="button"
+          className="workbuddy-credit-expiring-hint"
+          onClick={() => setCreditAccountId(account.id)}
+          title={page.t('workbuddy.credits.expiringHintTitle', '查看即将到期的积分明细')}
+        >
+          <Sparkles size={12} aria-hidden="true" />
+          {page.t('workbuddy.credits.expiring', '包含即将到期的积分')}
+        </button>
+      );
+    },
     // 卡片内的模型受限标识（切号前一眼确认）：可点 × 关闭
     renderCardNotice: (account) => <WorkbuddyProbeNotice accountId={account.id} />,
-  }), [page.t, probeVersion]);
+  }), [codexBindingId, page.t, probeVersion]);
   const creditAccount = store.accounts.find((account) => account.id === creditAccountId);
 
   return (
@@ -200,6 +291,14 @@ export function WorkbuddyAccountsPage() {
             <button
               type="button"
               className="btn btn-secondary btn-sm"
+              onClick={() => { setNativeCodexAccountId(store.currentAccountId ?? null); setNativeCodexOpen(true); }}
+            >
+              <Terminal size={14} aria-hidden="true" />
+              {page.t('workbuddy.nativeCodex.open', 'Codex 工具桥')}
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
               onClick={() => setProbeOpen(true)}
             >
               <Crosshair size={14} aria-hidden="true" />
@@ -212,7 +311,10 @@ export function WorkbuddyAccountsPage() {
             page={page}
             platformConfig={platformConfig}
             onSelectionChange={setSelectedAccountIds}
-            onRefreshAccounts={() => { store.fetchAccounts(); }}
+            onRefreshAccounts={() => {
+              store.fetchAccounts();
+              void refreshWorkbuddyLogLimits(true);
+            }}
           />
         </>
       )}
@@ -222,6 +324,13 @@ export function WorkbuddyAccountsPage() {
           account={creditAccount}
           accountLabel={page.maskAccountText(getWorkbuddyAccountDisplayEmail(creditAccount))}
           onClose={() => setCreditAccountId(null)}
+        />
+      )}
+      {nativeCodexOpen && (
+        <WorkbuddyCodexNativeModal
+          accounts={store.accounts}
+          initialAccountId={nativeCodexAccountId}
+          onClose={() => { setNativeCodexOpen(false); setNativeCodexAccountId(null); }}
         />
       )}
       {probeOpen && (

@@ -7,6 +7,7 @@ fn new_local_access_collection() -> Result<CodexLocalAccessCollection, String> {
         port: allocate_initial_local_port(CODEX_LOCAL_ACCESS_LOCALHOST_BIND_HOST)?,
         api_key: generate_local_api_key(),
         api_keys: Vec::new(),
+        workbuddy_delegate_revoked_key_ids: Vec::new(),
         account_pools: Vec::new(),
         account_pool_revision: 0,
         access_scope: CodexLocalAccessScope::Localhost,
@@ -36,6 +37,8 @@ fn new_local_access_collection() -> Result<CodexLocalAccessCollection, String> {
         custom_routing_rules: Vec::new(),
         account_model_rules: Vec::new(),
         account_quota_floors: HashMap::new(),
+        account_speeds: HashMap::new(),
+        account_concurrency_limits: HashMap::new(),
         model_aliases: Vec::new(),
         suppress_oauth_model_alias: false,
         model_pricing_version: DEFAULT_MODEL_PRICING_VERSION,
@@ -49,7 +52,7 @@ fn new_local_access_collection() -> Result<CodexLocalAccessCollection, String> {
         responses_websockets_enabled: false,
         max_retry_credentials: 0,
         max_retry_interval_ms: DEFAULT_MAX_RETRY_INTERVAL_MS,
-        continuous_overload_retry: false,
+        availability_defaults_v1_migrated: true,
         timeouts: CodexLocalAccessTimeouts::default(),
         active_timeout_preset_id: BUILTIN_TIMEOUT_PRESET_LONG_WAIT_ID.to_string(),
         timeout_presets: Vec::new(),
@@ -547,28 +550,26 @@ pub async fn update_local_access_backup_dispatch(account_id: String, enabled: bo
 
 pub async fn update_local_access_account_quota_floor(
     account_id: String,
-    minimum_remaining_percent: Option<i32>,
+    floors: CodexLocalAccessQuotaFloors,
 ) -> Result<CodexLocalAccessState, String> {
-    if minimum_remaining_percent.is_some_and(|floor| !(1..=100).contains(&floor)) {
+    if [floors.hourly_percent, floors.weekly_percent].into_iter().flatten().any(|floor| !(1..=100).contains(&floor)) {
         return Err("CODEX_LOCAL_ACCESS_INVALID_QUOTA_FLOOR".into());
     }
     ensure_runtime_loaded_without_start().await?;
     let _update = image_configuration_update_lock().lock().await;
-    {
-        let mut runtime = gateway_runtime().lock().await;
-        let collection = runtime.collection.as_ref().ok_or("本地接入集合尚未创建")?;
-        if !collection.account_ids.contains(&account_id) {
-            return Err("CODEX_LOCAL_ACCESS_QUOTA_FLOOR_ACCOUNT_UNAVAILABLE".into());
-        }
+    let path = local_access_file_path()?;
+    let (published, account) = tokio::task::spawn_blocking(move || {
         let account = codex_account::load_account(&account_id);
-        if minimum_remaining_percent.is_some() && account.as_ref().is_none_or(|account| {
+        if !floors.is_empty() && account.as_ref().is_none_or(|account| {
             account.is_api_key_auth() || account.is_agent_identity_auth() || account.is_web_session_auth()
         }) {
             return Err("CODEX_LOCAL_ACCESS_QUOTA_FLOOR_ACCOUNT_UNAVAILABLE".into());
         }
-        let published = persist_account_quota_floor(
-            &local_access_file_path()?, &account_id, minimum_remaining_percent,
-        )?;
+        let collection = persist_account_quota_floor(&path, &account_id, floors)?;
+        Ok::<_, String>((collection, account))
+    }).await.map_err(|error| error.to_string())??;
+    {
+        let mut runtime = gateway_runtime().lock().await;
         if let Some(collection) = &mut runtime.collection {
             collection.account_quota_floors = published.account_quota_floors;
             prune_account_quota_floors(collection);
@@ -576,6 +577,57 @@ pub async fn update_local_access_account_quota_floor(
         }
         if let Some(account) = account {
             sync_runtime_quota_cooldowns(&mut runtime, &[account], now_ms());
+        }
+    }
+    emit_local_access_state_updated();
+    snapshot_state_without_gateway_reload().await
+}
+
+pub async fn update_local_access_account_speed(
+    account_id: String,
+    speed: Option<CodexAppSpeed>,
+) -> Result<CodexLocalAccessState, String> {
+    ensure_runtime_loaded_without_start().await?;
+    let _update = image_configuration_update_lock().lock().await;
+    let path = local_access_file_path()?;
+    let published = tokio::task::spawn_blocking(move || persist_account_speed(&path, &account_id, speed))
+        .await.map_err(|error| error.to_string())??;
+    {
+        let mut runtime = gateway_runtime().lock().await;
+        if let Some(collection) = &mut runtime.collection {
+            collection.account_speeds = published.account_speeds;
+            prune_account_speeds(collection);
+            collection.updated_at = collection.updated_at.max(published.updated_at);
+        }
+    }
+    emit_local_access_state_updated();
+    snapshot_state_without_gateway_reload().await
+}
+
+pub async fn update_local_access_account_concurrency_limit(
+    account_id: String,
+    max_concurrency: Option<u16>,
+) -> Result<CodexLocalAccessState, String> {
+    if max_concurrency.is_some_and(|limit| limit > MAX_ACCOUNT_CONCURRENCY_LIMIT) {
+        return Err("CODEX_LOCAL_ACCESS_INVALID_CONCURRENCY_LIMIT".into());
+    }
+    ensure_runtime_loaded_without_start().await?;
+    let _update = image_configuration_update_lock().lock().await;
+    {
+        let mut runtime = gateway_runtime().lock().await;
+        let collection = runtime.collection.as_ref().ok_or("本地接入集合尚未创建")?;
+        if !collection.account_ids.contains(&account_id) {
+            return Err("CODEX_LOCAL_ACCESS_CONCURRENCY_LIMIT_ACCOUNT_UNAVAILABLE".into());
+        }
+        let published = persist_account_concurrency_limit(
+            &local_access_file_path()?,
+            &account_id,
+            max_concurrency,
+        )?;
+        if let Some(collection) = &mut runtime.collection {
+            collection.account_concurrency_limits = published.account_concurrency_limits;
+            prune_account_concurrency_limits(collection);
+            collection.updated_at = collection.updated_at.max(published.updated_at);
         }
     }
     emit_local_access_state_updated();
@@ -1197,6 +1249,20 @@ pub async fn remove_deleted_accounts_from_local_access_pool(
 pub async fn remove_local_access_accounts(
     account_ids: &[String],
 ) -> Result<CodexLocalAccessState, String> {
+    remove_local_access_accounts_inner(account_ids, false).await.map(|(state, _)| state)
+}
+
+pub(crate) async fn remove_local_access_members(
+    account_ids: &[String],
+) -> Result<(CodexLocalAccessState, Vec<String>), String> {
+    remove_local_access_accounts_inner(account_ids, true).await
+}
+
+async fn remove_local_access_accounts_inner(
+    account_ids: &[String],
+    only_members: bool,
+) -> Result<(CodexLocalAccessState, Vec<String>), String> {
+    let update_guard = image_configuration_update_lock().lock().await;
     ensure_runtime_loaded_without_start().await?;
 
     let maybe_collection = {
@@ -1205,17 +1271,23 @@ pub async fn remove_local_access_accounts(
     };
 
     let Some(mut collection) = maybe_collection else {
-        return snapshot_state().await;
+        drop(update_guard);
+        return Ok((snapshot_state().await?, Vec::new()));
     };
 
-    let remove_ids = account_ids
+    let mut remove_ids = account_ids
         .iter()
         .map(|id| id.trim())
         .filter(|id| !id.is_empty())
         .map(str::to_string)
         .collect::<HashSet<_>>();
+    if only_members {
+        let member_ids: HashSet<&str> = collection.account_ids.iter().map(String::as_str).collect();
+        remove_ids.retain(|id| member_ids.contains(id.as_str()));
+    }
     if remove_ids.is_empty() {
-        return snapshot_state().await;
+        drop(update_guard);
+        return Ok((snapshot_state().await?, Vec::new()));
     }
 
     let removed_account_ids = collection
@@ -1232,8 +1304,13 @@ pub async fn remove_local_access_accounts(
     let refs_changed = remove_account_refs_from_collection(&mut collection, &remove_ids);
     let (changed, _) = sanitize_collection(&mut collection)?;
     if !refs_changed && !changed {
-        return snapshot_state().await;
+        drop(update_guard);
+        return Ok((snapshot_state().await?, Vec::new()));
     }
+    collection.chatgpt_plan_service_revision = collection
+        .chatgpt_plan_service_revision
+        .checked_add(1)
+        .ok_or("CHATGPT_PLAN_SERVICE_CHANGED")?;
     collection.updated_at = now_ms();
     save_collection_to_disk(&collection)?;
 
@@ -1242,8 +1319,20 @@ pub async fn remove_local_access_accounts(
         sync_runtime_collection(&mut runtime, collection);
     }
 
+    drop(update_guard);
     ensure_gateway_matches_runtime().await?;
-    snapshot_state().await
+    Ok((snapshot_state().await?, removed_account_ids))
+}
+
+// Managed profiles pin the original local key in their ownership marker.
+// Generic rotation must not strand the profile before its key can be revoked.
+fn ensure_local_access_api_key_rotation_allowed(
+    api_key: &CodexLocalAccessApiKey,
+) -> Result<(), String> {
+    if api_key.workbuddy_delegate.is_some() {
+        return Err("WORKBUDDY_DELEGATE_KEY_ROTATION_UNSUPPORTED".into());
+    }
+    Ok(())
 }
 
 pub async fn rotate_local_access_api_key() -> Result<CodexLocalAccessState, String> {
@@ -1272,6 +1361,7 @@ pub async fn rotate_local_access_api_key() -> Result<CodexLocalAccessState, Stri
             .iter_mut()
             .find(|item| item.id == primary_id)
         {
+            ensure_local_access_api_key_rotation_allowed(api_key)?;
             api_key.key = generate_local_api_key();
             api_key.updated_at = now;
             api_key.last_used_at = None;
@@ -1514,6 +1604,7 @@ pub async fn rotate_local_access_named_api_key(
     else {
         return Err("API Key 不存在".to_string());
     };
+    ensure_local_access_api_key_rotation_allowed(api_key)?;
     api_key.key = generate_local_api_key();
     api_key.updated_at = now_ms();
     api_key.last_used_at = None;
@@ -1626,9 +1717,45 @@ pub async fn update_local_access_bound_oauth_account(
 
 pub async fn clear_local_access_stats() -> Result<CodexLocalAccessState, String> {
     ensure_runtime_loaded().await?;
-    tauri::async_runtime::spawn_blocking(clear_local_access_usage_events_db)
-        .await
-        .map_err(|error| format!("清空 API 服务请求日志任务失败: {error}"))??;
+    let identity_store = {
+        let runtime = gateway_runtime().lock().await;
+        runtime
+            .native_handle
+            .as_ref()
+            .map(native_api::Handle::identity_store)
+    };
+    let identity_path = native_global_identity_path().ok();
+    tauri::async_runtime::spawn_blocking(move || {
+        clear_local_access_usage_events_db()?;
+        let compact_result = if let Some(store) = identity_store {
+            store.clear_archived_history_and_compact().map(Some)
+        } else if let Some(path) = identity_path {
+            native_api::identity::IdentityStore::compact_path_if_exists(&path)
+        } else {
+            Ok(None)
+        };
+        match compact_result {
+            Ok(Some(report)) => {
+                logger::log_info(&format!(
+                    "[API服务] 清空统计并压缩 identity.sqlite 完成: history={}, partial={}, checkpoints={}, items={}, vacuumed={}",
+                    report.deleted_history_rows,
+                    report.deleted_partial_rows,
+                    report.deleted_checkpoint_rows,
+                    report.deleted_item_rows,
+                    report.vacuumed,
+                ));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                logger::log_warn(&format!(
+                    "[API服务] 压缩 identity.sqlite 失败（已清空统计日志）: {error}"
+                ));
+            }
+        }
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|error| format!("清空 API 服务请求日志任务失败: {error}"))??;
 
     let cleared = empty_stats_snapshot();
     {

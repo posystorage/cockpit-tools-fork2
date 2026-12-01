@@ -29,6 +29,11 @@ fn responses_to_chat_inner(body: &Value, native: bool) -> Result<Value, ServiceE
         .ok_or_else(|| invalid("body", "expected an object"))?
         .iter().filter(|(key,_)| !matches!(key.as_str(), "input" | "instructions" | "previous_response_id" | "conversation" | "background" | "include" | "text" | "reasoning" | "max_output_tokens" | "truncation" | "store" | "tools" | "tool_choice"))
         .map(|(key,value)| (key.clone(),value.clone())).collect();
+    if !native {
+        // Codex-only correlation metadata has no Chat Completions meaning. Strict
+        // upstreams reject it, and lenient ones should not receive session ids.
+        out.remove("client_metadata");
+    }
     if body
         .get("previous_response_id")
         .is_some_and(|v| !v.is_null())
@@ -103,11 +108,16 @@ fn responses_to_chat_inner(body: &Value, native: bool) -> Result<Value, ServiceE
         out.insert("response_format".into(), value);
     }
     let converted = context.tools(native);
+    let has_tools = !converted.is_empty();
     out.remove("tools");
-    if !converted.is_empty() {
+    if has_tools {
         out.insert("tools".into(), json!(converted));
     }
-    if let Some(choice) = body.get("tool_choice") {
+    // Codex compaction can send "auto" with no tools. Strict Chat upstreams
+    // reject that combination after conversion omits the empty tools array.
+    if let Some(choice) = body.get("tool_choice").filter(|choice| {
+        has_tools || choice.as_str().is_some_and(|mode| mode.eq_ignore_ascii_case("none"))
+    }) {
         out.insert(
             "tool_choice".into(),
             choice_to_chat(choice, &context, native)?,
@@ -343,6 +353,9 @@ pub(crate) fn chat_to_response_with_context(
             .get(if custom { "input" } else { "arguments" })
             .cloned()
             .unwrap_or(json!(""));
+        if let Some(extra_content) = call.get("extra_content") {
+            item["extra_content"] = extra_content.clone();
+        }
         context.restore_item(&mut item);
         output.push(item);
     }

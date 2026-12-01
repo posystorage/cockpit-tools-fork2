@@ -862,17 +862,6 @@ fn default_auto_switch_groups() -> Vec<AutoSwitchGroupDefinition> {
             ],
         },
         AutoSwitchGroupDefinition {
-            id: "g4_argon".into(),
-            name: "Gemini 4 Argon".into(),
-            models: vec![
-                "gemini-4-argon".into(),
-                "gemini-4-argon-medium".into(),
-                "gemini-4-argon-high".into(),
-                "argon:weekly".into(),
-                "gemini-argon-wtu-weekly".into(),
-            ],
-        },
-        AutoSwitchGroupDefinition {
             id: "claude_45".to_string(),
             name: "Claude".to_string(),
             models: vec![
@@ -1050,12 +1039,7 @@ fn normalize_model_for_group_match(value: &str) -> String {
     {
         return "gemini-4-carbon".into();
     }
-    if normalized.starts_with("gemini-4-argon")
-        || matches!(
-            normalized.as_str(),
-            "argon:weekly" | "gemini-argon-wtu-weekly"
-        )
-    {
+    if normalized.starts_with("gemini-4-argon") {
         return "gemini-4-argon".into();
     }
     if normalized.starts_with("gemini-3.8-flash") {
@@ -1758,7 +1742,8 @@ pub async fn fetch_quota_with_fresh_token(
     let token = match oauth::ensure_fresh_token(&account.token).await {
         Ok(t) => t,
         Err(e) => {
-            if e.contains("invalid_grant") {
+            let invalid_grant = is_antigravity_invalid_grant_refresh_error(&e);
+            if invalid_grant {
                 account.disabled = true;
                 account.disabled_at = Some(chrono::Utc::now().timestamp());
                 account.disabled_reason = Some(format!("invalid_grant: {}", e));
@@ -1767,7 +1752,7 @@ pub async fn fetch_quota_with_fresh_token(
             account.quota_error = Some(QuotaErrorInfo {
                 code: None,
                 message: format!("OAuth error: {}", e),
-                reason: if e.contains("invalid_grant") {
+                reason: if invalid_grant {
                     Some("invalid_grant".to_string())
                 } else {
                     None
@@ -2241,12 +2226,62 @@ pub async fn switch_account_local_no_restart(account_id: &str) -> Result<Account
     Ok(account)
 }
 
+fn antigravity_refresh_error_body(error: &str) -> Option<serde_json::Value> {
+    serde_json::from_str(error.strip_prefix("刷新失败: ")?).ok()
+}
+
+fn is_antigravity_invalid_grant_refresh_error(error: &str) -> bool {
+    error.contains("error_code=invalid_grant")
+        || antigravity_refresh_error_body(error)
+            .and_then(|body| body.get("error")?.as_str().map(str::to_owned))
+            .as_deref()
+            == Some("invalid_grant")
+}
+
+fn is_transient_antigravity_refresh_error(error: &str) -> bool {
+    if modules::oauth::is_transient_refresh_transport_error(error)
+        || (modules::oauth::is_transient_http_error(error)
+            && !is_antigravity_invalid_grant_refresh_error(error))
+    {
+        return true;
+    }
+    if let Some(payload) = antigravity_refresh_error_body(error) {
+        if let Some(code) = payload.get("error").and_then(|value| value.as_str()) {
+            return matches!(
+                code,
+                "temporarily_unavailable" | "server_error" | "rate_limit_exceeded"
+            );
+        }
+        return payload
+            .pointer("/error/code")
+            .and_then(|value| value.as_u64())
+            .is_some_and(|status| matches!(status, 408 | 429 | 500..=599));
+    }
+
+    error.starts_with("刷新请求失败:")
+        || error.starts_with("刷新数据解析失败: error decoding response body")
+}
+
 /// 准备账号注入：确保 Token 新鲜并落盘
 pub async fn prepare_account_for_injection(account_id: &str) -> Result<Account, String> {
     let mut account = load_account(account_id)?;
-    let fresh_token = modules::oauth::ensure_fresh_token(&account.token)
-        .await
-        .map_err(|e| format!("Token 刷新失败: {}", e))?;
+    let fresh_token = match modules::oauth::ensure_fresh_token(&account.token).await {
+        Ok(token) => token,
+        Err(error) if is_transient_antigravity_refresh_error(&error) => {
+            let current = load_account(account_id)?;
+            if !current.token.access_token.trim().is_empty()
+                && current.token.expiry_timestamp > chrono::Utc::now().timestamp() + 30
+                && !current.disabled
+            {
+                modules::logger::log_warn(
+                    "[Account] 提前续期暂时失败，继续使用仍有效的 access_token",
+                );
+                return Ok(current);
+            }
+            return Err(format!("Token 刷新失败: {}", error));
+        }
+        Err(error) => return Err(format!("Token 刷新失败: {}", error)),
+    };
     if fresh_token.access_token != account.token.access_token {
         modules::logger::log_info("[Account] Token 已刷新");
         account.token = fresh_token.clone();
@@ -2462,7 +2497,7 @@ mod new_antigravity_model_tests {
             &reported,
         );
         assert!(explicit.iter().any(|group| group.id == "g4_carbon"));
-        assert!(explicit.iter().any(|group| group.id == "g4_argon"));
+        assert!(!explicit.iter().any(|group| group.id == "g4_argon"));
     }
 
     #[test]
@@ -2475,8 +2510,7 @@ mod new_antigravity_model_tests {
             normalize_model_for_group_match("gemini-4-carbon-high"),
             "gemini-4-carbon"
         );
-        let argon = groups.iter().find(|group| group.id == "g4_argon").unwrap();
-        assert!(argon.models.contains(&"gemini-4-argon-high".into()));
+        assert!(!groups.iter().any(|group| group.id == "g4_argon"));
         assert_eq!(
             normalize_model_for_group_match("gemini-4-argon-high"),
             "gemini-4-argon"

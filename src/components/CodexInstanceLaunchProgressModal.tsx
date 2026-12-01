@@ -1,3 +1,6 @@
+import { useCodexCountryProgress } from './useCodexCountryProgress';
+import { countryProgressLines } from '../utils/codexCountryProgress';
+import { codexCountryErrorKey, codexCountryErrorValues } from '../utils/codexProxyCountry';
 import { resolveCodexAccountDisplayName } from "../utils/codexAccountDisplayName";
 import { codexPathRecoveryKey, withCodexPathRecovery } from '../stores/useCodexPathRecoveryStore';
 import { isCodexLaunchCancelled } from '../utils/codexLaunchCancellation';
@@ -80,6 +83,10 @@ interface LaunchStepState {
   details: Record<string, unknown>;
 }
 
+function isDesktopResumeWarning(status: unknown): boolean {
+  return typeof status === "string" && !["started", "deduplicated", "waiting"].includes(status);
+}
+
 interface LaunchProgressState {
   instanceId: string;
   instanceName: string;
@@ -107,6 +114,7 @@ const STEP_IDS: LaunchStepId[] = [
   "stopPrevious",
   "prepareCredentials",
   "writeProfile",
+  "checkProxyCountry",
   "startClient",
 ];
 
@@ -117,7 +125,7 @@ function createState(payload: LaunchProgressPayload): LaunchProgressState {
     isDefault: payload.isDefault === true,
     progress: payload.progress ?? 2,
     status: "running",
-    steps: STEP_IDS.map((id) => ({ id, status: "pending", details: {} })),
+    steps: STEP_IDS.map((id) => ({ id, status: id === "checkProxyCountry" ? "skipped" : "pending", details: {} })),
     transferConflictingAccount: payload.transferConflictingAccount === true,
     expectedSwitchBinding: payload.expectedSwitchBinding,
     accountId: payload.accountId,
@@ -137,6 +145,7 @@ function optionalBoolean(value: unknown): boolean | null {
 export function CodexInstanceLaunchProgressModal() {
   const { t, i18n } = useTranslation();
   const [state, setState] = useState<LaunchProgressState | null>(null);
+  useCodexCountryProgress(setState);
   const [actionBusy, setActionBusy] = useState<"locate" | "transfer" | "cancel" | null>(
     null,
   );
@@ -152,13 +161,17 @@ export function CodexInstanceLaunchProgressModal() {
     let unlistenSwitch: (() => void) | undefined;
     const applyPayload = (payload: LaunchProgressPayload) => {
       if (disposed || !payload.instanceId) return;
+      if (payload.type === "error" && codexCountryErrorKey(payload.error)) {
+        payload = { ...payload, step: "checkProxyCountry", stepStatus: "error",
+          details: { ...payload.details, error: payload.error } };
+      }
       const prerequisiteKey = payload.type === "error" ? proxyEnginePrerequisiteKey(payload.error) : null;
       if (prerequisiteKey) {
         presentProxyEnginePrerequisite(payload.error);
         payload = { ...payload, error: t(prerequisiteKey) };
       }
       const lifecycleKey = payload.type === "error" ? codexLaunchErrorKey(payload.error) : null;
-      if (lifecycleKey) payload = { ...payload, error: t(lifecycleKey) };
+      if (lifecycleKey) payload = { ...payload, error: t(lifecycleKey, codexCountryErrorValues(payload.error)) };
       if (payload.type === "complete") setActionError(null);
       setState((previous) => {
         if ((payload.type === "cancelled" || payload.cancelled === true)
@@ -193,7 +206,9 @@ export function CodexInstanceLaunchProgressModal() {
               step.id === payload.step
                 ? {
                     ...step,
-                    status: step.details.cliResumeError && payload.stepStatus === "completed"
+                    status: (step.details.cliResumeError ||
+                      isDesktopResumeWarning(payload.details?.desktopResumeStatus ?? step.details.desktopResumeStatus)) &&
+                      payload.stepStatus === "completed"
                       ? "warning"
                       : payload.stepStatus || "running",
                     details: { ...step.details, ...(payload.details || {}) },
@@ -215,7 +230,7 @@ export function CodexInstanceLaunchProgressModal() {
             ...base,
             progress: 100,
             status: "completed",
-            steps: steps.map((step) => step.id === "startClient" && !step.details.cliResumeError
+            steps: steps.map((step) => step.id === "startClient" && step.status !== "warning" && !step.details.cliResumeError
               ? { ...step, status: "completed", details: { ...step.details, error: undefined } } : step),
             error: undefined,
             authFailure: null,
@@ -234,7 +249,10 @@ export function CodexInstanceLaunchProgressModal() {
             payload.authFailure ?? parseCodexSwitchAuthFailure(payload.error);
           const isAuthRequired = authFailure !== null;
           const unconfirmed = isCodexLaunchUnconfirmed(payload.error);
+          const countryFailed = steps.some(step => step.id === "checkProxyCountry" && step.status === "error");
           const markedSteps = steps.map((step) =>
+            countryFailed && step.id !== "checkProxyCountry" && step.status === "running"
+              ? { ...step, status: "pending" as const } :
             step.status === "running"
               ? {
                   ...step,
@@ -325,13 +343,40 @@ export function CodexInstanceLaunchProgressModal() {
     });
   });
 
+  const desktopResumeStatus = state?.steps.find((step) => step.id === "startClient")?.details.desktopResumeStatus;
+  const keepDesktopResumeResult = typeof desktopResumeStatus === "string" && desktopResumeStatus !== "deduplicated";
+  const [desktopResumeRetrying, setDesktopResumeRetrying] = useState(false);
+
+  const retryDesktopResume = async () => {
+    if (!state || desktopResumeRetrying) return;
+    setDesktopResumeRetrying(true);
+    setActionError(null);
+    try {
+      const instanceId = state.instanceId;
+      const outcome = await invoke<string>("codex_retry_desktop_resume", { instanceId });
+      setState((previous) => previous !== state ? previous : {
+        ...previous,
+        steps: previous.steps.map((step) => step.id === "startClient" ? {
+          ...step,
+          status: isDesktopResumeWarning(outcome) ? "warning" : "completed",
+          details: { ...step.details, desktopResumeStatus: outcome },
+        } : step),
+      });
+    } catch {
+      setActionError(t("codex.desktopResume.unavailable"));
+    } finally {
+      setDesktopResumeRetrying(false);
+    }
+  };
+
   useEffect(() => {
     if (state?.status !== "completed") return;
     setActionBusy(null);
     void useCodexInstanceStore.getState().refreshInstances();
+    if (keepDesktopResumeResult) return;
     const timer = window.setTimeout(() => setState(null), 1600);
     return () => window.clearTimeout(timer);
-  }, [state?.status]);
+  }, [state?.status, keepDesktopResumeResult]);
 
   const relativeTime = useMemo(
     () =>
@@ -411,6 +456,8 @@ export function CodexInstanceLaunchProgressModal() {
       return [t("codex.switchProgress.detail.waiting")];
     }
     switch (step.id) {
+      case "checkProxyCountry":
+        return step.status === "skipped" ? [t("codex.proxy.country.notRequired")] : countryProgressLines(step.details, t);
       case "checkInstance":
         return step.details.userDataDir
           ? [String(step.details.userDataDir)]
@@ -503,6 +550,9 @@ export function CodexInstanceLaunchProgressModal() {
           ] : [])];
       case "startClient":
         if (state.status === "unconfirmed") return [t("codex.launchConfirmation.description")];
+        if (typeof step.details.desktopResumeStatus === "string") {
+          return [t(`codex.desktopResume.${desktopResumeRetrying ? "waiting" : step.details.desktopResumeStatus}`)];
+        }
         if (step.details.cliResumeStarted) return [t("instances.accountLease.detail.cliResumeStarted")];
         if (typeof step.details.cliResumeError === "string")
           return [t("codex.switchProgress.detail.clientStartWarning"), step.details.cliResumeError];
@@ -635,13 +685,14 @@ export function CodexInstanceLaunchProgressModal() {
     } catch (error) {
       if (isCodexLaunchUnconfirmed(error)) return;
       const errorKey = codexLaunchErrorKey(error);
-      setActionError(errorKey ? t(errorKey) : String(error).replace(/^Error:\s*/, ""));
+      setActionError(errorKey ? t(errorKey, codexCountryErrorValues(error)) : String(error).replace(/^Error:\s*/, ""));
     } finally {
       setRetryBusy(null);
     }
   };
 
-  const failedStepId = state.source === "switch-service"
+  const failedStepId = state.source === "switch-service" || codexCountryErrorKey(state.error) !== null
+    || state.steps.some(step => step.id === "checkProxyCountry" && step.status === "error")
     ? undefined
     : state.steps.find((step) =>
         step.status === "error" || step.status === "warning",
@@ -697,7 +748,7 @@ export function CodexInstanceLaunchProgressModal() {
     } catch (error) {
       if (isCodexLaunchUnconfirmed(error)) return;
       const errorKey = codexLaunchErrorKey(error);
-      setActionError(errorKey ? t(errorKey) : String(error).replace(/^Error:\s*/, ""));
+      setActionError(errorKey ? t(errorKey, codexCountryErrorValues(error)) : String(error).replace(/^Error:\s*/, ""));
     } finally {
       setRetryBusy(null);
     }
@@ -857,7 +908,7 @@ export function CodexInstanceLaunchProgressModal() {
               const failureKey = codexLaunchErrorKey(failureValue);
               const failure =
                 step.status === "error"
-                  ? failureKey ? t(failureKey) : conciseCodexCredentialFailure(failureValue)
+                  ? failureKey ? t(failureKey, codexCountryErrorValues(failureValue)) : conciseCodexCredentialFailure(failureValue)
                   : null;
               const renderedDetailLines =
                 failure && !detailLines.some((line) => line.includes(failure))
@@ -959,6 +1010,20 @@ export function CodexInstanceLaunchProgressModal() {
             <button type="button" className="btn btn-primary" onClick={() => setState(null)}>
               {t("common.close", "关闭")}
             </button>
+          </div>
+        )}
+
+        {state.status === "completed" && keepDesktopResumeResult && (
+          <div className="codex-switch-progress-footer codex-instance-launch-footer">
+            <button type="button" className="btn btn-secondary" onClick={() => setState(null)}>
+              {t("common.close")}
+            </button>
+            {desktopResumeStatus === "notReady" && (
+              <button type="button" className="btn btn-primary" onClick={() => void retryDesktopResume()} disabled={desktopResumeRetrying}>
+                {desktopResumeRetrying && <RefreshCw size={14} className="loading-spinner" />}
+                {t("codex.desktopResume.retry")}
+              </button>
+            )}
           </div>
         )}
 

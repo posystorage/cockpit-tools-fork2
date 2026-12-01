@@ -353,6 +353,14 @@ fn upsert_account_with_import_hints(
     )
 }
 
+fn oauth_identity_claims_compatible(left: Option<&str>, right: Option<&str>) -> bool {
+    match (normalize_optional_ref(left), normalize_optional_ref(right)) {
+        (Some(left), Some(right)) => left == right,
+        _ => true,
+    }
+}
+
+/// Saved token claims take precedence over cached identity fields for email changes.
 fn oauth_reauth_matches_user_and_workspace(
     target: &CodexAccount,
     user_id: Option<&str>,
@@ -370,24 +378,18 @@ fn oauth_reauth_matches_user_and_workspace(
     let access_account = extract_chatgpt_account_id_from_access_token(&target.tokens.access_token);
     let access_organization =
         extract_chatgpt_organization_id_from_access_token(&target.tokens.access_token);
-    let compatible = |left: Option<&str>, right: Option<&str>| {
-        match (normalize_optional_ref(left), normalize_optional_ref(right)) {
-            (Some(left), Some(right)) => left == right,
-            _ => true,
-        }
-    };
     let matches_id = |stored: Option<&str>, received: Option<&str>| {
         let stored = normalize_optional_ref(stored);
         stored.is_some() && stored == normalize_optional_ref(received)
     };
-    compatible(access_account.as_deref(), id_account.as_deref())
-        && compatible(access_organization.as_deref(), id_organization.as_deref())
+    oauth_identity_claims_compatible(access_account.as_deref(), id_account.as_deref())
+        && oauth_identity_claims_compatible(access_organization.as_deref(), id_organization.as_deref())
         && matches_id(stored_user.as_deref(), user_id)
         && matches_id(
             access_account.as_deref().or(id_account.as_deref()),
             account_id,
         )
-        && compatible(
+        && oauth_identity_claims_compatible(
             access_organization
                 .as_deref()
                 .or(id_organization.as_deref())
@@ -402,7 +404,9 @@ fn resolve_reauth_target_account_id(
     user_id: Option<&str>,
     account_id: Option<&str>,
     organization_id: Option<&str>,
+    workspace_claims_verified: bool,
     generated_id: &str,
+    index_accounts: &[CodexAccountSummary],
 ) -> Result<Option<String>, String> {
     let Some(target_id) = normalize_optional_ref(target_account_id) else {
         return Ok(None);
@@ -413,12 +417,25 @@ fn resolve_reauth_target_account_id(
         return Err("API Key 账号不能通过 OAuth 重新授权".to_string());
     }
     if !target.email.trim().is_empty() && !target.email.eq_ignore_ascii_case(email) {
-        if !is_oauth_identity_candidate(&target)
+        if !workspace_claims_verified
+            || !is_oauth_identity_candidate(&target)
             || !oauth_reauth_matches_user_and_workspace(&target, user_id, account_id, organization_id)
         {
             return Err(format!(
                 "CODEX_OAUTH_RESTART_REQUIRED: 重新授权账号邮箱不匹配: 目标账号为 {}，本次授权为 {}",
                 target.email, email
+            ));
+        }
+        // 换邮箱后，新地址若已归属其他记录，重新授权绝不接管该记录：
+        // 目标账号原地更新，冲突记录保持原样，由用户显式处理。
+        if index_accounts.iter().any(|item| {
+            item.id != target_id
+                && item.id != target.id
+                && item.email.trim().eq_ignore_ascii_case(email.trim())
+        }) {
+            return Err(format!(
+                "CODEX_OAUTH_RESTART_REQUIRED: Codex 账号已存在: {}",
+                email
             ));
         }
         // 重新授权会清理衍生 ID 下的重复记录，换邮箱时先确认该记录的身份。
@@ -478,15 +495,22 @@ fn upsert_account_with_hints_and_reauth_target(
     let subscription_active_until = normalize_optional_value(
         subscription_active_until_hint.or(token_subscription_active_until),
     );
-    let account_id = normalize_optional_value(
-        extract_chatgpt_account_id_from_access_token(&tokens.access_token)
-            .or(id_token_account_id)
-            .or(account_id_hint),
+    let access_token_account_id =
+        extract_chatgpt_account_id_from_access_token(&tokens.access_token);
+    let access_token_org_id =
+        extract_chatgpt_organization_id_from_access_token(&tokens.access_token);
+    let workspace_claims_compatible = oauth_identity_claims_compatible(
+        access_token_account_id.as_deref(),
+        id_token_account_id.as_deref(),
+    ) && oauth_identity_claims_compatible(
+        access_token_org_id.as_deref(),
+        id_token_org_id.as_deref(),
     );
+    let token_account_id = normalize_optional_value(access_token_account_id.or(id_token_account_id));
+    let workspace_claims_verified = workspace_claims_compatible && token_account_id.is_some();
+    let account_id = normalize_optional_value(token_account_id.or(account_id_hint));
     let organization_id = normalize_optional_value(
-        extract_chatgpt_organization_id_from_access_token(&tokens.access_token)
-            .or(id_token_org_id)
-            .or(organization_id_hint),
+        access_token_org_id.or(id_token_org_id).or(organization_id_hint),
     );
 
     // Prepare legacy storage first, then read and update the current index while
@@ -504,7 +528,9 @@ fn upsert_account_with_hints_and_reauth_target(
         user_id.as_deref(),
         account_id.as_deref(),
         organization_id.as_deref(),
+        workspace_claims_verified,
         &generated_id,
+        &index.accounts,
     )?;
     let has_reauth_target = reauth_target.is_some();
 
@@ -595,6 +621,7 @@ fn upsert_account_with_hints_and_reauth_target(
     if let Some(proxy) = selected_proxy {
         account.egress_proxy_url = Some(proxy);
         account.egress_proxy_disabled = false;
+        account.egress_proxy_client_defaults = false;
     }
 
     // Save the replacement before removing an existing duplicate.

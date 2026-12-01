@@ -968,7 +968,15 @@ fn insert_live_local_access_usage_event(
 
 fn insert_live_usage_event_in_transaction(conn:&Connection,event:&CodexLocalAccessUsageEvent,official:Option<&str>)->Result<(),String> {
     if event.local_rejection {
-        return insert_request_rejection(conn, event).map_err(|error| error.to_string());
+        insert_request_rejection(conn, event).map_err(|error| error.to_string())?;
+        if let Some(detail) = event.rejection_diagnostics.as_ref() {
+            let mut detail = normalize_rejection_diagnostics((**detail).clone());
+            // The queued audit owns identity and time; a companion cannot attach elsewhere.
+            detail.request_id = event.request_id.clone();
+            detail.captured_at_ms = event.timestamp;
+            insert_request_diagnostic(conn, detail)?;
+        }
+        return Ok(());
     }
     insert_local_access_usage_event_with_identity(conn, event,official)?;
     insert_request_connection_source(conn, event).map_err(|error| error.to_string())?;
@@ -1810,6 +1818,7 @@ fn clear_local_access_usage_events_db() -> Result<(), String> {
         .map_err(|e| format!("清空 API 服务策略拒绝日志失败: {e}"))?;
     conn.execute_batch("COMMIT")
         .map_err(|e| format!("提交清空 API 服务请求日志失败: {}", e))?;
+    let _ = conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
     REMOTE_ANALYTICS_REVISION.fetch_add(1,Ordering::AcqRel);
     Ok(())
 }
@@ -1826,17 +1835,18 @@ fn usage_event_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodexLocalA
         let value: i64 = row.get(name)?;
         Ok(value.max(0) as u64)
     };
+    let authorization_route = row.get::<_, String>("authorization_route").ok()
+        .filter(|route| matches!(route.as_str(), "official" | "local_gateway"));
+    let attempts = row.get::<_, Option<String>>("authorization_attempts_json").ok().flatten();
     let mut event = CodexLocalAccessUsageEvent {
         local_rejection: false,
+        rejection_diagnostics: None,
         connection_source: request_connection_source_from_row(row),
         budget_settlement: None,
-        service_tier_adaptation: row.get::<_, String>("authorization_route").ok()
-            .filter(|route| route == "official")
-            .and_then(|_| row.get::<_, Option<String>>("authorization_attempts_json").ok().flatten())
-            .as_deref().and_then(service_tier_adaptation_from_attempts_json),
-        authorization_route: row.get::<_, String>("authorization_route").ok().filter(|route| matches!(route.as_str(), "official" | "local_gateway")),
-        authorization_fallback: row.get::<_, Option<String>>("authorization_attempts_json").ok().flatten()
-            .as_deref().and_then(authorization_fallback_from_attempts_json),
+        service_tier_adaptation: attempts.as_deref().and_then(service_tier_adaptation_from_attempts_json)
+            .filter(|trace| trace.is_valid_for_route(authorization_route.as_deref())),
+        authorization_route,
+        authorization_fallback: attempts.as_deref().and_then(authorization_fallback_from_attempts_json),
         timestamp: row.get("timestamp")?,
         request_id: row.get("request_id")?,
         account_id: row.get("account_id")?,
@@ -2852,6 +2862,7 @@ fn append_usage_event_with_meta(
     let model_id = model_id.unwrap_or_default().trim().to_string();
     let event = CodexLocalAccessUsageEvent {
         local_rejection: false,
+        rejection_diagnostics: None,
         connection_source: None,
         budget_settlement: None,
         authorization_route: None,

@@ -67,6 +67,67 @@
         assert_eq!(config.antigravity_app_path, "/Applications/Antigravity IDE.app");
     }
 
+    #[test]
+    fn antigravity_desktop_defaults_patch_keeps_existing_configuration_compatible() {
+        let mut previous = serde_json::to_value(UserConfig::default()).unwrap();
+        previous
+            .as_object_mut()
+            .unwrap()
+            .remove("antigravity_desktop_quota_capsule_enabled");
+        let mut config: UserConfig = serde_json::from_value(previous).unwrap();
+        assert!(config.antigravity_desktop_quota_capsule_enabled);
+
+        let custom = serde_json::json!({
+            "antigravity_desktop_chinese_enabled": true,
+            "antigravity_desktop_layout": "knowledge_work",
+            "antigravity_desktop_permission": "turbo",
+            "antigravity_legacy_app_path": "/Applications/Antigravity.app",
+        });
+        apply_general_config_updates(&mut config, custom.as_object().unwrap()).unwrap();
+
+        let restored = serde_json::json!({
+            "antigravity_desktop_chinese_enabled": false,
+            "antigravity_desktop_layout": "software_engineering",
+            "antigravity_desktop_permission": "request_review",
+            "antigravity_desktop_quota_capsule_enabled": false,
+        });
+        apply_general_config_updates(&mut config, restored.as_object().unwrap()).unwrap();
+        let saved = serde_json::to_value(&config).unwrap();
+        for (field, value) in restored.as_object().unwrap() {
+            assert_eq!(saved.get(field), Some(value));
+        }
+        assert_eq!(config.antigravity_legacy_app_path, "/Applications/Antigravity.app");
+        let reloaded: UserConfig = serde_json::from_value(saved).unwrap();
+        assert!(!reloaded.antigravity_desktop_quota_capsule_enabled);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn workbuddy_general_settings_reject_new_node_paths_without_blocking_other_changes() {
+        let previous = r"C:\WorkBuddy\resources\node.exe";
+        let mut config = UserConfig {
+            workbuddy_app_path: previous.into(),
+            ..UserConfig::default()
+        };
+        let unrelated = serde_json::json!({"workbuddy_auto_refresh_minutes": 30});
+        apply_general_config_updates(&mut config, unrelated.as_object().unwrap()).unwrap();
+        assert_eq!(config.workbuddy_auto_refresh_minutes, 30);
+        assert_eq!(config.workbuddy_app_path, previous);
+
+        let other_node = r"D:\WorkBuddy\resources\NODE.EXE";
+        let invalid = serde_json::json!({"workbuddy_app_path": other_node});
+        let error = apply_general_config_updates(&mut config, invalid.as_object().unwrap())
+            .unwrap_err();
+        assert!(error.contains(other_node));
+        assert_eq!(config.workbuddy_app_path, previous);
+
+        for path in [r"C:\WorkBuddy\WorkBuddy.exe", ""] {
+            let update = serde_json::json!({"workbuddy_app_path": path});
+            apply_general_config_updates(&mut config, update.as_object().unwrap()).unwrap();
+            assert_eq!(config.workbuddy_app_path, path);
+        }
+    }
+
     struct MetadataTestDir(PathBuf);
 
     impl MetadataTestDir {
@@ -330,8 +391,9 @@
             assert_eq!(restored.show_tray_icon, visible);
             assert!(restored.hide_dock_icon);
             assert!(restored.menu_bar_quota_enabled);
-            assert_eq!(crate::should_hide_dock_icon(&restored), visible);
-            assert_eq!(crate::should_hide_startup_minimized_window(&restored, true), visible);
+            assert!(crate::should_hide_startup_minimized_window(
+                &restored, true
+            ));
         }
     }
 
@@ -356,9 +418,33 @@
     }
 
     #[test]
+    fn menu_bar_quota_layout_defaults_and_survives_unrelated_updates() {
+        let mut legacy = serde_json::to_value(UserConfig::default()).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("menu_bar_quota_layout");
+        let mut config: UserConfig = serde_json::from_value(legacy).unwrap();
+        assert_eq!(config.menu_bar_quota_layout, "horizontal");
+        for (input, expected) in [
+            (" stacked ", "stacked"),
+            ("horizontal", "horizontal"),
+            ("invalid", "horizontal"),
+        ] {
+            let patch = serde_json::json!({ "menu_bar_quota_layout": input });
+            apply_general_config_updates(&mut config, patch.as_object().unwrap()).unwrap();
+            let unrelated = serde_json::json!({ "show_tray_icon": false });
+            apply_general_config_updates(&mut config, unrelated.as_object().unwrap()).unwrap();
+            let restored: UserConfig =
+                serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
+            assert_eq!(restored.menu_bar_quota_layout, expected);
+        }
+    }
+
+    #[test]
     fn menu_bar_quota_keeps_claude_cli_separate_from_desktop() {
         let mut config = UserConfig::default();
-        for platform in ["claude_cli", "claude_manager"] {
+        for platform in ["claude_cli", "claude_manager", "t3code"] {
             let patch = serde_json::json!({ "menu_bar_quota_platform": platform });
             apply_general_config_updates(&mut config, patch.as_object().unwrap()).unwrap();
             let saved = serde_json::to_value(&config).unwrap();
@@ -470,6 +556,16 @@
     fn general_config_patch_persists_session_sharing_switches() {
         let mut config = UserConfig::default();
         assert!(!config.claude_share_code_sessions_on_switch);
+        assert!(config.workbuddy_ai_share_sessions_on_switch);
+        let mut old_config = serde_json::to_value(&config).unwrap();
+        old_config
+            .as_object_mut()
+            .unwrap()
+            .remove("workbuddy_ai_share_sessions_on_switch");
+        old_config["workbuddy_share_sessions_on_switch"] = serde_json::json!(false);
+        config = serde_json::from_value(old_config).unwrap();
+        assert!(!config.workbuddy_share_sessions_on_switch);
+        assert!(config.workbuddy_ai_share_sessions_on_switch);
         let updates = serde_json::json!({
             "claude_share_code_sessions_on_switch": true,
             "codebuddy_share_sessions_on_switch": true,
@@ -479,6 +575,7 @@
             "trae_cn_share_sessions_on_switch": true,
             "trae_solo_cn_share_sessions_on_switch": true,
             "workbuddy_share_sessions_on_switch": true,
+            "workbuddy_ai_share_sessions_on_switch": false,
         })
         .as_object()
         .expect("patch should be an object")
@@ -495,6 +592,7 @@
         assert!(config.trae_cn_share_sessions_on_switch);
         assert!(config.trae_solo_cn_share_sessions_on_switch);
         assert!(config.workbuddy_share_sessions_on_switch);
+        assert!(!config.workbuddy_ai_share_sessions_on_switch);
     }
 
     #[test]

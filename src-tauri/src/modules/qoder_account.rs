@@ -142,28 +142,8 @@ pub fn accounts_index_path_string() -> Result<String, String> {
     )
 }
 
-fn normalize_account_id(account_id: &str) -> Result<String, String> {
-    let trimmed = account_id.trim();
-    if trimmed.is_empty() {
-        return Err("账号 ID 不能为空".to_string());
-    }
-
-    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") {
-        return Err("账号 ID 非法，包含路径字符".to_string());
-    }
-
-    let valid = trimmed
-        .chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.');
-    if !valid {
-        return Err("账号 ID 非法，仅允许字母/数字/._-".to_string());
-    }
-
-    Ok(trimmed.to_string())
-}
-
 fn resolve_account_file_path(account_id: &str) -> Result<PathBuf, String> {
-    let normalized = normalize_account_id(account_id)?;
+    let normalized = qoder_identity::normalize_account_id(account_id)?;
     Ok(get_accounts_dir()?.join(format!("{}.json", normalized)))
 }
 
@@ -200,6 +180,7 @@ pub fn load_account(account_id: &str) -> Option<QoderAccount> {
 }
 
 fn save_account_file(account: &QoderAccount) -> Result<(), String> {
+    super::qoder_channel::ide_source(account)?;
     let path = resolve_account_file_path(account.id.as_str())?;
     crate::modules::secure_account_storage::write_account_preserving_switch_time(
         &path, "qoder", account,
@@ -377,7 +358,21 @@ pub fn remove_accounts(account_ids: &[String]) -> Result<(), String> {
 }
 
 fn parse_json_or_string(raw: &str) -> Value {
-    serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_string()))
+    match serde_json::from_str::<Value>(raw) {
+        Ok(Value::String(inner)) => {
+            let trimmed = inner.trim();
+            if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                if let Ok(nested @ (Value::Object(_) | Value::Array(_))) =
+                    serde_json::from_str::<Value>(trimmed)
+                {
+                    return nested;
+                }
+            }
+            Value::String(inner)
+        }
+        Ok(value) => value,
+        Err(_) => Value::String(raw.to_string()),
+    }
 }
 
 fn walk_value<'a>(value: &'a Value, path: &str, visit: &mut dyn FnMut(&str, &'a Value)) {
@@ -984,6 +979,7 @@ pub(crate) fn save_refresh(
         return Err("QODER_SESSION_CHANGED".into());
     }
     let mut index = load_account_index_checked()?;
+    let has_usage = usage.is_some();
     let mut updated = snapshot_to_account(
         QoderSnapshot {
             user_info_raw: Some(user_info),
@@ -1000,6 +996,12 @@ pub(crate) fn save_refresh(
         .quota_query_last_error
         .as_ref()
         .map(|_| chrono::Utc::now().timestamp_millis());
+    // The account card labels quota freshness with `usage_updated_at`, so only a
+    // call that stored a usage snapshot may move it. A token renewal reaches this
+    // function with `usage = None` and would otherwise claim a quota it never read.
+    if has_usage && updated.quota_query_last_error.is_none() {
+        updated.usage_updated_at = Some(now_ts());
+    }
     save_account_file(&updated)?;
     refresh_summary(&mut index, &updated);
     save_account_index(&index)?;
@@ -1016,6 +1018,24 @@ pub fn upsert_account_from_snapshot(
         user_plan_raw,
         credit_usage_raw,
     })
+}
+
+/// Builds the account details for a snapshot without touching any store, so
+/// callers that own their own index can persist it themselves.
+pub(crate) fn build_account_from_snapshot(
+    user_info_raw: Value,
+    user_plan_raw: Option<Value>,
+    credit_usage_raw: Option<Value>,
+    existing: Option<&QoderAccount>,
+) -> QoderAccount {
+    snapshot_to_account(
+        QoderSnapshot {
+            user_info_raw: Some(user_info_raw),
+            user_plan_raw,
+            credit_usage_raw,
+        },
+        existing,
+    )
 }
 
 pub fn get_default_qoder_state_db_path() -> Option<PathBuf> {
@@ -1043,13 +1063,23 @@ pub fn ensure_state_db_path_for_user_data_dir(user_data_dir: &str) -> Result<Pat
     Ok(resolve_state_db_path_for_user_data_dir(user_data_dir))
 }
 
-fn read_local_session(root: &Path) -> Result<Option<QoderSnapshot>, String> {
+fn read_local_session_with_mode(
+    root: &Path,
+    passive_cooldown: bool,
+) -> Result<Option<QoderSnapshot>, String> {
     let db_path = root.join("User/globalStorage/state.vscdb");
-    let [user_info, plan] = crate::modules::vscode_inject::read_qoder_secret_snapshot(
-        &db_path,
-        [QODER_SECRET_USER_INFO_KEY, QODER_SECRET_USER_PLAN_KEY],
-    )?
-    .map(|value| value.map(|text| parse_json_or_string(&text)));
+    let raw_values = if passive_cooldown {
+        crate::modules::vscode_inject::read_qoder_secret_snapshot_passive(
+            &db_path,
+            [QODER_SECRET_USER_INFO_KEY, QODER_SECRET_USER_PLAN_KEY],
+        )?
+    } else {
+        crate::modules::vscode_inject::read_qoder_secret_snapshot(
+            &db_path,
+            [QODER_SECRET_USER_INFO_KEY, QODER_SECRET_USER_PLAN_KEY],
+        )?
+    };
+    let [user_info, plan] = raw_values.map(|value| value.map(|text| parse_json_or_string(&text)));
     if crate::modules::qoder_oauth::access_token_from_info(user_info.as_ref()).is_none() {
         return Ok(None);
     }
@@ -1058,6 +1088,14 @@ fn read_local_session(root: &Path) -> Result<Option<QoderSnapshot>, String> {
         user_plan_raw: plan,
         credit_usage_raw: None,
     }))
+}
+
+fn read_local_session(root: &Path) -> Result<Option<QoderSnapshot>, String> {
+    read_local_session_with_mode(root, false)
+}
+
+fn read_local_session_passive(root: &Path) -> Result<Option<QoderSnapshot>, String> {
+    read_local_session_with_mode(root, true)
 }
 
 pub(crate) fn local_session_matches(root: &Path, account: &QoderAccount) -> Result<bool, String> {
@@ -1115,7 +1153,7 @@ pub(crate) fn reconcile_current_account() -> Result<Option<String>, String> {
     };
     let wal = database.with_extension("vscdb-wal");
     let before = (stamp(&database), stamp(&wal));
-    let snapshot = before.0.map(|_| read_local_session(&root));
+    let snapshot = before.0.map(|_| read_local_session_passive(&root));
     let index = load_account_index_checked()?;
     let previous = crate::modules::provider_current_state::resolve_existing_current_account_id(
         "qoder",
@@ -1152,7 +1190,7 @@ pub(crate) fn reconcile_current_account() -> Result<Option<String>, String> {
 
 pub(crate) fn local_identity_key() -> Option<String> {
     let root = crate::modules::qoder_instance::get_default_qoder_user_data_dir().ok()?;
-    let snapshot = read_local_session(&root).ok()??;
+    let snapshot = read_local_session_passive(&root).ok()??;
     let (source, org) = qoder_identity::scope(
         snapshot.user_info_raw.as_ref(),
         snapshot.user_plan_raw.as_ref(),
@@ -1166,6 +1204,23 @@ pub(crate) fn resolve_current_account_id(accounts: &[QoderAccount]) -> Option<St
         "qoder",
         accounts.iter().map(|account| account.id.as_str()),
     )
+}
+
+/// 记录凭据刚被写入客户端，供列表显示"当前登录"。原生适配器的切换走这里，
+/// 与 IDE 注入路径分开：那条路径改的是 state.vscdb，这条只动客户端凭据文件。
+pub fn mark_switched(account_id: &str) -> Result<(), String> {
+    update_existing_account(account_id, |account| {
+        account.last_used = now_ts();
+        account.last_switched_at = Some(account.last_used);
+    })?
+    .ok_or_else(|| "QODER_ACCOUNT_NOT_FOUND".to_string())?;
+    Ok(())
+}
+
+/// 刷新后检查全局 Qoder 账号的剩余额度。判定见 `qoder_quota_alert`。
+pub fn run_quota_alert_if_needed(
+) -> Result<Option<crate::modules::account::QuotaAlertPayload>, String> {
+    crate::modules::qoder_quota_alert::run(crate::modules::qoder_quota_alert::QoderStore::Global)
 }
 
 fn serialize_raw_or_fallback(raw: &Option<Value>, fallback: Value) -> Result<String, String> {
@@ -1252,57 +1307,13 @@ pub fn inject_to_qoder_for_user_data_dir(
 pub fn inject_to_qoder_at_path(db_path: &Path, account_id: &str) -> Result<(), String> {
     let account =
         load_account(account_id).ok_or_else(|| format!("Qoder 账号不存在: {}", account_id))?;
-    let access_token =
-        crate::modules::qoder_oauth::access_token_from_info(account.auth_user_info_raw.as_ref())
-            .ok_or("QODER_REAUTH_REQUIRED")?;
+    super::qoder_channel::ide_source(&account)?;
+    let payload = qoder_ide_payload(&account, false)?;
     if let Some(parent) = db_path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("创建 Qoder state.vscdb 目录失败: {}", e))?;
     }
-
-    let mut info = account
-        .auth_user_info_raw
-        .as_ref()
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    info.insert("token".into(), Value::String(access_token));
-    if let Some(id) = &account.user_id {
-        info.entry("id")
-            .or_insert_with(|| Value::String(id.clone()));
-    }
-    info.entry("email")
-        .or_insert_with(|| Value::String(account.email.clone()));
-    let user_info_json = Value::Object(info).to_string();
-    let user_plan_json = serialize_raw_or_fallback(
-        &account.auth_user_plan_raw,
-        build_user_plan_fallback(&account),
-    )?;
-    let personal_usage = account.auth_credit_usage_raw.as_ref().map(|raw| {
-        crate::modules::qoder_usage::personal(raw)
-            .cloned()
-            .unwrap_or(Value::Null)
-    });
-    let credit_usage_json =
-        serialize_raw_or_fallback(&personal_usage, build_credit_usage_fallback(&account))?;
-    let enterprise_usage = account
-        .auth_credit_usage_raw
-        .as_ref()
-        .and_then(crate::modules::qoder_usage::enterprise)
-        .cloned()
-        .unwrap_or(Value::Null);
-    crate::modules::vscode_inject::inject_qoder_secret_snapshot(
-        db_path,
-        &[
-            (QODER_SECRET_USER_INFO_KEY, &user_info_json),
-            (QODER_SECRET_USER_PLAN_KEY, &user_plan_json),
-            (QODER_SECRET_CREDIT_USAGE_KEY, &credit_usage_json),
-            (
-                QODER_SECRET_ENTERPRISE_USAGE_KEY,
-                &enterprise_usage.to_string(),
-            ),
-        ],
-    )?;
+    crate::modules::vscode_inject::inject_qoder_secret_snapshot(db_path, &qoder_ide_entries(&payload))?;
 
     verify_state_db_key_exists(db_path, QODER_SECRET_USER_INFO_KEY)?;
     verify_state_db_key_exists(db_path, QODER_SECRET_USER_PLAN_KEY)?;
@@ -1322,6 +1333,69 @@ pub fn inject_to_qoder_at_path(db_path: &Path, account_id: &str) -> Result<(), S
         db_path.to_string_lossy()
     ));
     Ok(())
+}
+
+fn qoder_ide_payload(account: &QoderAccount, cn: bool) -> Result<[String; 4], String> {
+    let access_token =
+        crate::modules::qoder_oauth::access_token_from_info(account.auth_user_info_raw.as_ref())
+            .ok_or("QODER_REAUTH_REQUIRED")?;
+    let mut info = account
+        .auth_user_info_raw
+        .as_ref()
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    info.insert("token".into(), Value::String(access_token));
+    if let Some(id) = &account.user_id {
+        info.entry("id")
+            .or_insert_with(|| Value::String(id.clone()));
+    }
+    info.entry("email")
+        .or_insert_with(|| Value::String(account.email.clone()));
+    if cn {
+        info.insert("login_source".into(), Value::String("qodercn".into()));
+    }
+    let user_info_json = Value::Object(info).to_string();
+    let mut user_plan_json = serialize_raw_or_fallback(
+        &account.auth_user_plan_raw,
+        build_user_plan_fallback(account),
+    )?;
+    if cn {
+        let mut plan = serde_json::from_str::<Value>(&user_plan_json).map_err(|error| error.to_string())?
+            .as_object().cloned().unwrap_or_default();
+        plan.insert("login_source".into(), Value::String("qodercn".into()));
+        plan.insert("login_version".into(), Value::String("2.0".into()));
+        user_plan_json = Value::Object(plan).to_string();
+    }
+    let personal_usage = account.auth_credit_usage_raw.as_ref().map(|raw| {
+        crate::modules::qoder_usage::personal(raw)
+            .cloned()
+            .unwrap_or(Value::Null)
+    });
+    let credit_usage_json =
+        serialize_raw_or_fallback(&personal_usage, build_credit_usage_fallback(account))?;
+    let enterprise_usage = account
+        .auth_credit_usage_raw
+        .as_ref()
+        .and_then(crate::modules::qoder_usage::enterprise)
+        .cloned()
+        .unwrap_or(Value::Null);
+    Ok([user_info_json, user_plan_json, credit_usage_json, enterprise_usage.to_string()])
+}
+
+fn qoder_ide_entries(payload: &[String; 4]) -> [(&'static str, &str); 4] {
+    [
+        (QODER_SECRET_USER_INFO_KEY, &payload[0]),
+        (QODER_SECRET_USER_PLAN_KEY, &payload[1]),
+        (QODER_SECRET_CREDIT_USAGE_KEY, &payload[2]),
+        (QODER_SECRET_ENTERPRISE_USAGE_KEY, &payload[3]),
+    ]
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn inject_cn_ide_snapshot(db_path: &Path, account: &QoderAccount) -> Result<(), String> {
+    let payload = qoder_ide_payload(account, true)?;
+    crate::modules::vscode_inject::inject_qoder_cn_ide_secret_snapshot(db_path, &qoder_ide_entries(&payload))
 }
 
 pub fn update_account_tags(account_id: &str, tags: Vec<String>) -> Result<QoderAccount, String> {

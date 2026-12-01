@@ -170,6 +170,13 @@ test('the config modal requires an explicit address for legacy keys and forwards
   const h = loadHookModule(new URL('../components/apiKeyFun/ApiKeyFunKeyConfigModal.tsx', import.meta.url), {
     'react-i18next': { useTranslation: () => ({ t }) },
     '../SingleSelectDropdown': { SingleSelectDropdown: 'select' },
+    '../ModalErrorMessage': {
+      ModalErrorMessage: 'ModalErrorMessage',
+      useModalErrorState: () => {
+        const [message, setMessage] = h.hooks.useState(null);
+        return { message, clear: () => setMessage(null), report: setMessage };
+      },
+    },
     '../../utils/apikeyFunClientConfigs': { ...clientConfigs,
       buildApiKeyFunClientPreview: (input: any) => {
         previewCalls.push(input);

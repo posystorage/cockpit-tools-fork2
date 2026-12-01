@@ -3,7 +3,7 @@ import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import { loadHookModule, settlePromises } from '../../../tests/helpers/reactHookHarness';
 import * as diagnostics from '../../utils/codexRequestDiagnostics';
-import type { CodexLocalAccessRequestDetail } from '../../types/codexLocalAccess';
+import type { CodexHistoryShape, CodexLocalAccessRequestDetail } from '../../types/codexLocalAccess';
 
 const identity = loadHookModule(new URL('./CodexRequestIdentityHeaders.tsx', import.meta.url), {
   'lucide-react': { Activity: 'Activity', Copy: 'Copy' },
@@ -70,14 +70,20 @@ test('an identical error code does not turn unknown history or a successful tool
   success.unmount();
 });
 
-test('request details show the requested speed even when the upstream reports default', async () => {
-  const hook = harness({ requestedServiceTier: 'priority', responseServiceTier: 'default', serviceTier: 'standard' });
+test('request details distinguish client, outbound, reported and billing tiers with recorded unit rates', async () => {
+  const hook = harness({
+    requestedServiceTier: 'ultrafast', responseServiceTier: 'default', serviceTier: 'ultrafast',
+    serviceTierAdaptation: { requestedTier: 'priority', sentTier: 'ultrafast', reason: 'member_speed' },
+    modelPricingVersion: 9, inputUsdPerMillion: 6, cachedInputUsdPerMillion: 0, outputUsdPerMillion: 20,
+  });
   await settlePromises();
   const content = text(hook.flush());
-  assert.match(content, /requestedTier:codex.speed.fast/);
-  assert.doesNotMatch(content, /responseTier:|serviceTierHint/);
-  assert.equal(content.includes('codex.speed.standard'), false);
-  assert.equal(content.includes('legacyTier:'), false);
+  assert.match(content, /originalTier:codex.speed.fast/);
+  assert.match(content, /sentTier:codex.speed.ultrafast/);
+  assert.match(content, /responseTier:default/);
+  assert.match(content, /billingTier:codex.speed.ultrafast/);
+  assert.match(content, /pricingInput(?:US)?\$6\.00.*pricingCache(?:US)?\$0\.00.*pricingOutput(?:US)?\$20\.00/);
+  assert.doesNotMatch(content, /officialDefaultSpeed/);
   hook.unmount();
 });
 
@@ -114,6 +120,32 @@ test('image diagnostics show the requested and sent image models, driver, and up
   assert.match(text(entries[1]), /upstreamModel.*gpt-image-2.6-flare/s);
   assert.doesNotMatch(text(entries[1]), /clientModel|imageGenerationMainModel.label/);
   assert.match(text(entries[2]), /older-chat-model/);
+  hook.unmount();
+});
+
+test('history shape rejection shows client and upstream counts and flags on the affected attempt only', async () => {
+  const shape = (overrides: Partial<CodexHistoryShape> = {}) => ({
+    inputItems: 12, messages: 3, toolCalls: 1, toolOutputs: 2, compactionItems: 0,
+    hasPreviousResponse: true, hasCompactionControl: false, ...overrides,
+  });
+  const hook = harness({}, { detail: detail({ attempts: [
+    attempt(1, { responsesHistoryRejection: {
+      client: shape(), upstream: shape({ inputItems: 9, messages: 2 }),
+      compactionRequest: true, rebuiltHistory: false, recoveredContinuation: true,
+    } }),
+    attempt(2, {}),
+  ] }) });
+  await settlePromises();
+  const list = nodes(hook.flush(), (node) => node.type === 'ol' && node.props.className === 'codex-request-attempts')[0];
+  const entries = nodes(list, (node) => node.type === 'li');
+  const content = text(entries[0]);
+  assert.match(content, /historyRejectionTitle/);
+  assert.match(content, /historyRejectionHint/);
+  for (const value of ['client.inputItems', 'client.messages', 'upstream.inputItems', 'upstream.messages',
+    'compactionRequest', 'rebuiltHistory', 'recoveredContinuation', '12', '9']) {
+    assert.ok(content.includes(value), value);
+  }
+  assert.doesNotMatch(text(entries[1]), /historyRejectionTitle|historyRejectionHint/);
   hook.unmount();
 });
 
@@ -364,7 +396,8 @@ test('legacy request details leave the requested tier unspecified when only a mi
   await settlePromises();
   const content = text(hook.flush());
   assert.match(content, /requestedTier:—/);
-  assert.doesNotMatch(content, /responseTier:|legacyTier/);
+  assert.match(content, /sentTier:—.*responseTier:—.*billingTier:—/);
+  assert.doesNotMatch(content, /legacyTier/);
   assert.equal(content.includes('codex.speed.standard'), false);
   hook.unmount();
 });
@@ -395,7 +428,7 @@ test('official adjustment shows the original choice and the standard tier sent u
   const content = text(hook.flush());
   assert.match(content, /originalTier:codex.speed.fast/);
   assert.match(content, /sentTier:codex.speed.standard/);
-  assert.doesNotMatch(content, /responseTier:/);
+  assert.match(content, /responseTier:—/);
   assert.match(content, /officialDefaultSpeed/);
   assert.doesNotMatch(content, /authorizationFallback.title|requestLogFailed/);
   hook.unmount();
@@ -415,6 +448,7 @@ test('fallback to local retains the local tier and explains adjustment only on t
   assert.doesNotMatch(text(entries[1]), /officialDefaultSpeed|speedAdjusted/);
   const tierSection = nodes(tree, (node) => node.props?.['aria-labelledby'] === 'codex-request-tier-title')[0];
   assert.match(text(tierSection), /requestedTier:codex.speed.fast/);
-  assert.doesNotMatch(text(tierSection), /officialDefaultSpeed|sentTier/);
+  assert.match(text(tierSection), /sentTier:codex.speed.fast/);
+  assert.doesNotMatch(text(tierSection), /officialDefaultSpeed/);
   hook.unmount();
 });

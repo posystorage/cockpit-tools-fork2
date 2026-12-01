@@ -28,7 +28,7 @@ import {
   getApiKeyFunPrefillPage,
   type ApiKeyFunPrefillTarget,
 } from '../utils/apiKeyFunPrefill';
-import { resolveApiKeyFunGrokModel } from '../utils/apikeyFunClientConfigs';
+import { isApiKeyFunGeminiModel, resolveApiKeyFunGrokModel } from '../utils/apikeyFunClientConfigs';
 import { ApiKeyFunKeyConfigModal } from '../components/apiKeyFun/ApiKeyFunKeyConfigModal';
 import { ModalErrorMessage, useModalErrorState } from '../components/ModalErrorMessage';
 import {
@@ -188,7 +188,9 @@ export function ApiKeyFunPage() {
   const canAddCurrentKeyToCodex = Boolean(currentSavedKey && providerBaseUrl);
   const canAddCurrentKeyToClaude = apiKeyFunModelCatalog.some(isClaudeModelId);
   const canAddCurrentKeyToGrok = Boolean(resolveApiKeyFunGrokModel(apiKeyFunModelCatalog));
-  const canShowTargetActions = canAddCurrentKeyToCodex || canAddCurrentKeyToClaude || canAddCurrentKeyToGrok;
+  const geminiModels = apiKeyFunModelCatalog.filter(isApiKeyFunGeminiModel);
+  const canAddCurrentKeyToGemini = geminiModels.length > 0;
+  const canShowTargetActions = canAddCurrentKeyToCodex || canAddCurrentKeyToClaude || canAddCurrentKeyToGrok || canAddCurrentKeyToGemini;
   const canPrefillCurrentKey =
     Boolean(currentSavedKey) && !queryingModels && apiKeyFunModelCatalog.length > 0;
 
@@ -493,10 +495,15 @@ export function ApiKeyFunPage() {
   }, [apiKeyFunModelCatalog, setManagedKeyAction, t]);
 
   /** 「使用密钥」：按这把 Key 真实返回的模型渲染配置弹窗（只读 + 复制）。 */
-  const handleOpenKeyConfig = useCallback(async (item: ManagedApiKey) => {
+  const handleOpenKeyConfig = useCallback(async (item: ManagedApiKey, knownModels?: string[]) => {
     const requestSeq = ++configRequestSeqRef.current;
     const baseUrl = normalizeApiKeyFunClientBaseUrl(item.baseUrl);
     setConfigKey(item);
+    if (knownModels) {
+      setConfigModels(knownModels);
+      setConfigModelsLoading(false);
+      return;
+    }
     setConfigModels([]);
     setConfigModelsLoading(Boolean(baseUrl));
     if (!baseUrl) return;
@@ -742,6 +749,18 @@ export function ApiKeyFunPage() {
                       }}
                     >
                       <span>{t('apiKeyFun.keyManager.addToGrok', 'Add to Grok')}</span>
+                    </button>
+                  )}
+                  {canAddCurrentKeyToGemini && (
+                    <button
+                      type="button"
+                      className="btn apikey-fun-target-btn"
+                      disabled={!canPrefillCurrentKey}
+                      onClick={() => {
+                        if (currentSavedKey) void handleOpenKeyConfig(currentSavedKey, geminiModels);
+                      }}
+                    >
+                      <span>{t('apiKeyFun.keyManager.addToGeminiCli', '添加到 Gemini CLI')}</span>
                     </button>
                   )}
                   {canAddCurrentKeyToCodex && (

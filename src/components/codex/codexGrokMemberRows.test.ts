@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { CodexAccount } from '../../types/codex';
 import type { GrokAccount } from '../../types/grok';
-import { selectCodexLocalAccessMemberRows } from './codexGrokMemberRows';
+import { groupLegacyGrokMemberBindings, selectCodexLocalAccessMemberRows } from './codexGrokMemberRows';
 
 const codex = { id: 'codex', auth_mode: 'apikey' } as CodexAccount;
 const source = { id: 'source' } as GrokAccount;
@@ -29,30 +29,31 @@ test('a proxy remains removable when its Grok source has been deleted', () => {
   assert.deepEqual(ids(selectCodexLocalAccessMemberRows({ ...input, grokAccounts: [], grokRows: [] })), ['codex', 'proxy']);
 });
 
+test('legacy Grok bindings with the same email show once and retain all saved member IDs', () => {
+  const first = { ...proxy, id: 'first', email: 'Person@example.com' };
+  const second = { ...first, id: 'second', email: 'person@example.com', upstream_grok_account_id: 'other-old-source' };
+  const distinct = { ...second, id: 'distinct', email: 'distinct@example.com' };
+  const codexAccounts = [first, second, distinct];
+  const legacyGrokBindings = groupLegacyGrokMemberBindings(codexAccounts, []);
+  const selectedEndpointIds = new Set([second.id]);
+  const options = { ...input, codexAccounts, grokAccounts: [], grokRows: [], legacyGrokBindings, selectedEndpointIds };
+  assert.deepEqual(ids(selectCodexLocalAccessMemberRows(options)), ['second', 'distinct']);
+  assert.deepEqual(legacyGrokBindings.get(second.id), ['first', 'second']);
+  assert.deepEqual(ids(selectCodexLocalAccessMemberRows({ ...options, showGrokPlatform: false })), []);
+});
+
+test('matching email does not merge available Grok sources or bindings whose sources have not loaded', () => {
+  const first = { ...proxy, email: 'person@example.com' };
+  const second = { ...first, id: 'other', upstream_grok_account_id: 'other-source' };
+  const accounts = [first, second];
+  assert.equal(groupLegacyGrokMemberBindings(accounts, null).size, 0);
+  assert.equal(groupLegacyGrokMemberBindings(accounts, [source, { ...source, id: 'other-source' }]).size, 0);
+  const apiRows = accounts.map(({ upstream_grok_account_id, ...account }) => ({ ...account, api_base_url: 'https://shared.example.com/v1' }));
+  assert.deepEqual(ids(selectCodexLocalAccessMemberRows({ ...input, codexAccounts: apiRows, grokRows: [] })), ['proxy', 'other']);
+});
+
 test('filtering a source row does not bring back its hidden proxy', () => {
   assert.deepEqual(ids(selectCodexLocalAccessMemberRows({ ...input, grokRows: [] })), ['codex']);
-});
-
-test('Grok member quota chip uses the unified allowance even with a depleted product share', async () => {
-  const { CodexGrokBuildQuotaChip } = await import('./codexGrokMemberRows');
-  const account = {
-    id: 'unified', quota: {
-      isUnifiedBillingUser: true, weeklyLimitPercent: 99.99,
-      products: [{ product: 'PRODUCT_GROK_BUILD', usagePercent: 100 }],
-    },
-  } as GrokAccount;
-  const element = CodexGrokBuildQuotaChip({ account, t: (key, fallback) => typeof fallback === 'string' ? fallback : key });
-  assert.ok(element);
-  assert.match(element.props.children.props.title, /共享额度/);
-  assert.deepEqual(element.props.children.props.children[1].props.children, ['共享额度', ' ', 1, '%']);
-});
-
-test('incomplete legacy product amounts do not invent a fully available quota chip', async () => {
-  const { CodexGrokBuildQuotaChip } = await import('./codexGrokMemberRows');
-  for (const product of [{ product: 'GrokBuild', used: 12 }, { product: 'GrokBuild', total: 100 }]) {
-    const account = { id: 'legacy', quota: { products: [product] } } as GrokAccount;
-    assert.equal(CodexGrokBuildQuotaChip({ account, t: (key) => key }), null);
-  }
 });
 
 test('the Free filter hides non-members and keeps joined Free accounts visible', () => {

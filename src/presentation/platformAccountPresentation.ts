@@ -1,6 +1,12 @@
 import { getCodexServiceAccountDisplay, getCodexServiceSourceId } from "../utils/chatgptPlanOverview";
 import { resolveCodexAccountDisplayName } from "../utils/codexAccountDisplayName";
-import { getAntigravityModelDisplayName } from "../utils/antigravityModels";
+import {
+  canonicalSummaryWindowKey,
+  getAntigravityModelDisplayName,
+  isRetiredArgonSummaryGroup,
+  isRetiredArgonSummaryWindow,
+  resolveSummaryWindowPeriod,
+} from "../utils/antigravityModels";
 import type { Account } from "../types/account";
 import type {
   CodebuddyAccount,
@@ -27,6 +33,7 @@ import {
 import { getMiniMaxCodeQuotaGroups } from "../utils/minimaxCode/parser";
 import type { ZedAccount } from "../types/zed";
 import type { ZcodeAccount } from "../types/zcode";
+import type { T3CodeAccount } from "../types/t3code";
 import {
   formatResetTimeDisplay,
   getAntigravityTierBadge,
@@ -150,6 +157,13 @@ import {
   getZcodeQuotaGroups,
   getZcodeUsage,
 } from "../types/zcode";
+import {
+  getT3codeAccountDisplayEmail,
+  getT3codePlanBadge,
+  getT3codeQuotaGroups,
+  getT3codeUsage,
+  hasT3codeResolvedIdentity,
+} from "../types/t3code";
 import type { DisplayGroup } from "../services/groupService";
 import type { OfficialQuotaModel } from "../types/codebuddy-suite";
 import { getQuotaCategoryGroups } from "../utils/codebuddy-suite";
@@ -184,6 +198,7 @@ export interface UnifiedAccountPresentation {
   id: string;
   displayName: string;
   planLabel: string;
+  planTitle?: string;
   planClass: string;
   quotaItems: UnifiedQuotaMetric[];
   cycleText?: string;
@@ -556,9 +571,6 @@ export function getAntigravityQuotaDisplayItems(
   let claudeWeekly: (typeof models)[0] | undefined;
   let gemini5h: (typeof models)[0] | undefined;
   let geminiWeekly: (typeof models)[0] | undefined;
-  const argonWeekly = models.find(({ name }) =>
-    name === 'argon:weekly' || (name.startsWith('gemini-argon-') && name.endsWith('-weekly')),
-  );
   const carbonWeekly = models.find(({ name }) =>
     name === 'carbon:weekly' || name === 'gemini-carbon-wtu-weekly',
   );
@@ -680,15 +692,6 @@ export function getAntigravityQuotaDisplayItems(
       stale,
     });
   }
-  if (argonWeekly) {
-    result.push({
-      key: 'argon:weekly',
-      label: 'Gemini 4 Argon (Weekly)',
-      percentage: argonWeekly.percentage,
-      resetTime: argonWeekly.reset_time,
-      stale,
-    });
-  }
   if (carbonWeekly) {
     result.push({
       key: 'carbon:weekly',
@@ -697,6 +700,44 @@ export function getAntigravityQuotaDisplayItems(
       resetTime: carbonWeekly.reset_time,
       stale,
     });
+  }
+
+  const emittedKeys = new Set(result.map((item) => item.key.toLowerCase()));
+  for (const group of account.quota?.quota_summary_groups ?? []) {
+    if (isRetiredArgonSummaryGroup(group.id)) {
+      continue;
+    }
+    for (const win of group.windows ?? []) {
+      const rawId = win.id.trim();
+      if (!rawId || isRetiredArgonSummaryWindow(rawId)) {
+        continue;
+      }
+      const period = resolveSummaryWindowPeriod(rawId, win.period);
+      const canonicalKey = canonicalSummaryWindowKey(rawId, period);
+      const lowerId = rawId.toLowerCase();
+      if (
+        emittedKeys.has(canonicalKey.toLowerCase())
+        || emittedKeys.has(lowerId)
+        || ANTIGRAVITY_QUOTA_WINDOW_IDS.has(canonicalKey)
+        || ANTIGRAVITY_QUOTA_WINDOW_IDS.has(rawId)
+      ) {
+        continue;
+      }
+      if (isFree && period === '5h') {
+        continue;
+      }
+      emittedKeys.add(canonicalKey.toLowerCase());
+      emittedKeys.add(lowerId);
+      const matchingModel = models.find((m) => m.name.toLowerCase() === lowerId);
+      const periodLabel = period === 'weekly' ? 'Weekly' : period;
+      result.push({
+        key: canonicalKey,
+        label: periodLabel ? `${group.name} (${periodLabel})` : group.name,
+        percentage: win.percentage,
+        resetTime: win.reset_time || matchingModel?.reset_time || '',
+        stale,
+      });
+    }
   }
 
   return result;
@@ -710,10 +751,16 @@ const ANTIGRAVITY_QUOTA_WINDOW_IDS = new Set([
 ]);
 
 export function getAntigravityModelQuotaDisplayItems(account: Account): AgQuotaDisplayItem[] {
+  const summaryWindowIds = new Set(
+    (account.quota?.quota_summary_groups ?? []).flatMap((group) =>
+      (group.windows ?? []).map((win) => win.id),
+    ),
+  );
   return (account.quota?.models ?? [])
     .filter(({ name }) =>
       !ANTIGRAVITY_QUOTA_WINDOW_IDS.has(name)
-      && !(name.startsWith('gemini-argon-') && /-(weekly|5h)$/.test(name)),
+      && !summaryWindowIds.has(name)
+      && !isRetiredArgonSummaryWindow(name),
     )
     .map((model) => ({
       key: model.name,
@@ -765,6 +812,7 @@ export function buildAntigravityAccountPresentation(
     id: account.id,
     displayName: account.email,
     planLabel: tierBadge.label,
+    planTitle: tierBadge.rawTier || tierBadge.label,
     planClass: tierBadge.className,
     quotaItems,
   };
@@ -886,14 +934,9 @@ export function buildCodexAccountPresentation(
   // Verified bindings borrow original account display data only. Endpoint
   // credentials, eligibility and runtime health never consume this copy.
   account = getCodexServiceAccountDisplay(account);
-  const plan = account.plan_type?.toLowerCase() ?? "";
-  const workspaceName = account.account_name?.trim();
-  let displayName = account.email;
-  if (isCodexApiKeyAccount(account)) {
-    displayName = resolveCodexAccountDisplayName(account, t("common.apiKeyAccount"));
-  } else if ((plan.includes("team") || plan.includes("business")) && workspaceName && workspaceName !== account.email) {
-    displayName = account.email ? `${workspaceName} (${account.email})` : workspaceName;
-  }
+  const displayName = isCodexApiKeyAccount(account)
+    ? resolveCodexAccountDisplayName(account, t("common.apiKeyAccount"))
+    : account.email;
   const effectiveQuota = getCodexEffectiveQuotaPercentages(account.quota);
   const weeklyBlocksHourlyHint = effectiveQuota.weeklyBlocksHourly
     ? t("codex.quota.weeklyBlocksHourly", "周额度为 0，5小时额度已不可用")
@@ -1645,6 +1688,62 @@ export function buildZcodeAccountPresentation(
       t,
       "zcode.usageNormal",
       "zcode.usageAbnormal",
+    ),
+  };
+}
+
+export function buildT3codeAccountPresentation(
+  account: T3CodeAccount,
+  t: Translate,
+): UnifiedAccountPresentation {
+  const planLabel = getT3codePlanBadge(account, t("t3code.planUnlinked"));
+  const usage = getT3codeUsage(account);
+  const quotaItems: UnifiedQuotaMetric[] = [];
+
+  getT3codeQuotaGroups(account, t).forEach((group) => {
+    group.items.forEach((resource, index) => {
+      const remainPercent =
+        resource.remainPercent ??
+        (resource.total > 0 ? (resource.remain / resource.total) * 100 : null);
+      quotaItems.push({
+        key: `${group.key}_${resource.packageCode || index}`,
+        label: resource.packageName || group.label,
+        percentage: clampPercent(resource.usedPercent),
+        progressPercent: clampPercent(resource.usedPercent),
+        quotaClass: getRemainingQuotaClass(remainPercent ?? 0),
+        valueText: t("t3code.quota.usedOfTotal", {
+          used: formatQuotaNumber(resource.used),
+          total: formatQuotaNumber(resource.total),
+          defaultValue: "{{used}} / {{total}}",
+        }),
+        resetText: resolveResourceTimeText(
+          resource,
+          t,
+          "t3code.quota.updatedAt",
+          "t3code.quota.expireAt",
+        ),
+        resetAt: resource.refreshAt ?? resource.expireAt,
+        used: resource.used,
+        total: resource.total,
+        left: resource.remain,
+        showProgress: true,
+      });
+    });
+  });
+
+  return {
+    id: account.id,
+    displayName: hasT3codeResolvedIdentity(account)
+      ? getT3codeAccountDisplayEmail(account)
+      : t("t3code.pendingSyncIdentity"),
+    planLabel,
+    planClass: resolveSimplePlanClass(planLabel),
+    quotaItems,
+    ...buildUsageStatusSubline(
+      usage.isNormal,
+      t,
+      "t3code.usageNormal",
+      quotaItems.length || account.quota_query_last_error ? "t3code.usageAbnormal" : "t3code.usagePending",
     ),
   };
 }

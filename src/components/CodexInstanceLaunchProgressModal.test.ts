@@ -4,29 +4,30 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import ts from 'typescript';
 import { codexLaunchExcludedPids, isCodexLaunchUnconfirmed } from '../utils/codexLaunchConfirmation.ts';
+import { codexCountryErrorKey, codexCountryErrorValues } from '../utils/codexProxyCountry';
 import { codexLaunchErrorKey } from '../utils/codexLaunchProgress.ts';
 
 // Execute the production event reducer without opening an application or dialog.
 const source = ts.createSourceFile('modal.tsx', readFileSync(new URL('./CodexInstanceLaunchProgressModal.tsx', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 let reducer = '';
-let factory = '';
+const helpers: string[] = [];
 ts.forEachChild(source, function visit(node) {
-  if (ts.isFunctionDeclaration(node) && node.name?.text === 'createState') factory = node.getText(source);
+  if (ts.isFunctionDeclaration(node) && ['createState', 'isDesktopResumeWarning'].includes(node.name?.text ?? '')) helpers.push(node.getText(source));
   if (ts.isVariableDeclaration(node) && node.name.getText(source) === 'applyPayload') reducer = node.initializer!.getText(source);
   ts.forEachChild(node, visit);
 });
-assert.ok(reducer && factory);
-const compiled = ts.transpileModule(`${factory}\nglobalThis.applyPayload = ${reducer};`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+assert.ok(reducer && helpers.length === 2);
+const compiled = ts.transpileModule(`${helpers.join('\n')}\nglobalThis.applyPayload = ${reducer};`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
 
 function harness() {
   let state: any = null;
   let actionError: unknown = 'old action error';
   const context: Record<string, any> = {
-    disposed: false, STEP_IDS: ['checkInstance', 'writeProfile', 'startClient'],
+    disposed: false, STEP_IDS: ['checkInstance', 'writeProfile', 'checkProxyCountry', 'startClient'],
     setState(update: (previous: unknown) => unknown) { state = update(state); },
     setActionError(value: unknown) { actionError = value; }, setRetryBusy() {},
     proxyEnginePrerequisiteKey: () => null, presentProxyEnginePrerequisite() {},
-    codexLaunchErrorKey, codexLaunchExcludedPids, isCodexLaunchUnconfirmed,
+    codexCountryErrorKey, codexCountryErrorValues, codexLaunchErrorKey, codexLaunchExcludedPids, isCodexLaunchUnconfirmed,
     parseCodexSwitchAuthFailure: () => null, t: (key: string) => key,
   };
   vm.runInNewContext(compiled, context);
@@ -116,4 +117,22 @@ test('the launch error retains the expected CLI binding for retry', () => {
     expectedSwitchBinding: 'fixture-next',
   });
   assert.equal(h.state().expectedSwitchBinding, 'fixture-next');
+});
+
+test('a blocked country check does not label client startup or credentials as failed', () => {
+  const h = harness(); h.send({ type: 'start', accountId: 'a' });
+  h.send({ step: 'checkInstance', stepStatus: 'running' });
+  h.send({ step: 'checkProxyCountry', stepStatus: 'error', details: { error: 'PROXY_COUNTRY_MISMATCH:JP:SG' } });
+  h.send({ type: 'error', error: 'PROXY_COUNTRY_MISMATCH:JP:SG' });
+  assert.equal(h.state().steps.find((step: any) => step.id === 'checkProxyCountry').status, 'error');
+  assert.equal(h.state().steps.find((step: any) => step.id === 'checkInstance').status, 'pending');
+  assert.equal(h.state().steps.find((step: any) => step.id === 'startClient').status, 'pending');
+});
+
+test('country error codes select their own step even if a live evidence event was missed', () => {
+  const h = harness(); h.send({ type: 'start', accountId: 'a' });
+  h.send({ step: 'startClient', stepStatus: 'running' });
+  h.send({ type: 'error', error: 'PROXY_COUNTRY_UNAVAILABLE' });
+  assert.equal(h.state().steps.find((step: any) => step.id === 'checkProxyCountry').status, 'error');
+  assert.equal(h.state().steps.find((step: any) => step.id === 'startClient').status, 'pending');
 });

@@ -71,6 +71,11 @@ impl Drop for BlockingWorkGuard {
 pub(super) struct RequestTracker {
     peer_ip: Option<std::net::IpAddr>,
     pub overload: super::overload::Budget,
+    pub network_recovery: super::network_recovery::Budget,
+    pub(super) stream_bootstrap_retries: u8,
+    pub(super) stream_metadata_retry: bool,
+    pub(super) stream_recovery: Option<Box<super::stream_recovery::Candidate>>,
+    stream_recovery_captured: bool,
     pub(super) quota_exhausted_accounts: std::collections::HashSet<String>,
     quota_exhausted_attempt: Option<usize>,
     pub field_compat: super::request_compat::Budget,
@@ -219,6 +224,11 @@ impl RequestTracker {
             diagnostics: None,
             capture_payloads: false,
             overload: Default::default(),
+            network_recovery: Default::default(),
+            stream_bootstrap_retries: 0,
+            stream_metadata_retry: false,
+            stream_recovery: None,
+            stream_recovery_captured: false,
             quota_exhausted_accounts: Default::default(),
             quota_exhausted_attempt: None,
             field_compat: Default::default(),
@@ -269,6 +279,11 @@ impl RequestTracker {
         self.transport_identity = None;
         self.capture_payloads = capture_payloads;
         self.overload = Default::default();
+        self.network_recovery = Default::default();
+        self.stream_bootstrap_retries = 0;
+        self.stream_metadata_retry = false;
+        self.stream_recovery = None;
+        self.stream_recovery_captured = false;
         self.quota_exhausted_accounts.clear();
         self.quota_exhausted_attempt = None;
         self.field_compat = Default::default();
@@ -457,6 +472,7 @@ impl RequestTracker {
                 &report.upstream_model, report.operation,
             ).await;
         }
+        self.stream_recovery = None;
         // Keep diagnostics bounded even when the opt-in recovery keeps running.
         if let Some(context) = &mut self.diagnostics {
             if self.overload.continuous() && context.attempts.len() >= 32 {
@@ -566,6 +582,25 @@ impl RequestTracker {
         self.dispatch_count
     }
 
+    /// Only the first actual dispatch can arm this one-shot body recovery.
+    /// Generic rollback leaves the latch in place. A confirmed initial
+    /// connection failure can restore its unused eligibility.
+    pub(super) fn capture_stream_recovery(
+        &mut self,
+        prepared: &super::mapping::Prepared,
+        body: &serde_json::Value,
+        request: &reqwest::Request,
+    ) {
+        if self.stream_recovery_captured {
+            return;
+        }
+        self.stream_recovery_captured = true;
+        if self.dispatch_count == 1 {
+            self.stream_recovery =
+                super::stream_recovery::Candidate::capture(prepared, body, request);
+        }
+    }
+
     pub(super) fn upstream_account_ids(&self) -> std::collections::HashSet<String> {
         self.diagnostics.as_ref().map(|context| context.attempts.iter()
             .map(|attempt| attempt.account_id.clone()).chain(self.earlier_attempt_accounts.iter().cloned()).collect()).unwrap_or_default()
@@ -575,6 +610,66 @@ impl RequestTracker {
     /// (e.g. reqwest's is_connect). A timeout/read failure is not such evidence.
     pub(super) async fn discard_unsent_attempt(&mut self) -> bool {
         self.rollback_dispatch_checkpoint().await
+    }
+
+    /// Retain only non-inference metadata while preserving the original rollback.
+    pub(super) async fn discard_unsent_attempt_with_diagnostic(
+        &mut self,
+        failure: super::diagnostics::ConnectFailureMetadata,
+    ) -> bool {
+        if !failure.is_connect && !failure.is_builder {
+            return false;
+        }
+        let finished_at_ms = chrono::Utc::now().timestamp_millis();
+        let started_at_ms = self.diagnostics.as_ref()
+            .and_then(|context| context.attempts.last())
+            .map_or(finished_at_ms, |attempt| attempt.started_at_ms);
+        let latency_ms = self.quota_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        if !self.rollback_dispatch_checkpoint().await {
+            return false;
+        }
+        if failure.is_connect && !failure.is_builder
+            && self.dispatch_count == 0 && self.earlier_attempt_accounts.is_empty()
+        {
+            // begin_attempt clears the old candidate. A proven initial connect
+            // failure has not consumed the first real send's one-shot recovery.
+            // Never re-arm after any prior send, including truncated history.
+            self.stream_recovery = None;
+            self.stream_recovery_captured = false;
+        }
+        if let Some(context) = self.diagnostics.as_mut() {
+            let recovery = context.connection_recovery.get_or_insert_with(Default::default);
+            // A new proven-unsent failure starts a later connection episode.
+            recovery.stop_reason = None;
+            recovery.finished_at_ms = None;
+            recovery.total_attempts = recovery.total_attempts.saturating_add(1);
+            if recovery.attempts.len() < super::diagnostics::MAX_UNSENT_CONNECTION_ATTEMPTS {
+                recovery.attempts.push(super::diagnostics::UnsentConnectionAttempt {
+                    sequence: recovery.total_attempts,
+                    started_at_ms,
+                    finished_at_ms: finished_at_ms.max(started_at_ms),
+                    latency_ms,
+                    failure,
+                });
+            }
+            recovery.dropped_attempts = recovery.total_attempts.saturating_sub(recovery.attempts.len() as u32);
+        }
+        true
+    }
+
+    pub(super) fn finish_connection_recovery(
+        &mut self,
+        reason: super::diagnostics::ConnectionRecoveryStopReason,
+    ) {
+        if let Some(recovery) = self.diagnostics.as_mut()
+            .and_then(|context| context.connection_recovery.as_mut())
+        {
+            // Explicit policy outcomes take precedence over completion defaults.
+            if recovery.stop_reason.is_none() {
+                recovery.stop_reason = Some(reason);
+                recovery.finished_at_ms = Some(chrono::Utc::now().timestamp_millis());
+            }
+        }
     }
 
     /// The WebSocket upgrade succeeded, but the inference create frame was not
@@ -776,13 +871,19 @@ impl RequestTracker {
     }
 
     pub(super) fn request_size(&mut self, size: super::diagnostics::RequestSize) {
+        self.network_recovery.observe_request_bytes(size.total_bytes);
         self.request_size = Some(size);
     }
 
     pub(super) fn upstream_request_bytes(&mut self, bytes: usize) {
+        self.network_recovery.observe_request_bytes(bytes as u64);
         if let Some(attempt) = self.diagnostics.as_mut().and_then(|context| context.attempts.last_mut()) {
             attempt.upstream_request_bytes = Some(bytes as u64);
         }
+    }
+
+    pub(super) fn max_request_bytes(&self) -> u64 {
+        self.network_recovery.request_bytes()
     }
 
     pub(super) fn responses_history_rejection(
@@ -977,8 +1078,21 @@ impl RequestTracker {
         error: Option<&str>,
     ) -> Option<DiagnosticContext> {
         if self.dispatch_count == 0 {
-            self.diagnostics = None;
-            return None;
+            let mut context = self.diagnostics.take()?;
+            // Rejections retain correlation and typed connection metadata only.
+            context.attempts.clear();
+            context.payloads.clear();
+            context.proxy_route = None;
+            context.client_identity_metadata_captured = false;
+            context.client_installation_id = None;
+            context.client_chatgpt_account_id = None;
+            context.first_response_ms = None;
+            context.first_upstream_response_ms = None;
+            context.output_generation_ms = None;
+            context.failure_phase = Some(if context.connection_recovery.is_some() {
+                "connection"
+            } else { "routing" }.into());
+            return Some(context);
         }
         self.attempt_result(status, success, error);
         let mut context = self.diagnostics.take()?;
@@ -1099,19 +1213,36 @@ impl RequestTracker {
 
     pub(super) fn prepared_metadata(&mut self, prepared: &super::mapping::Prepared) {
         self.request_metadata(&prepared.body);
-        let requested = prepared.source_body.get("service_tier")
-            .and_then(serde_json::Value::as_str)
-            .or(prepared.route.default_service_tier.as_deref());
+        use super::contract::RouteServiceTier;
+        use crate::modules::codex_speed::{CLIENT_SERVICE_TIER_HEADER, CLIENT_SERVICE_TIER_VALUE};
+        let sent = prepared.body.get("service_tier").and_then(serde_json::Value::as_str);
+        let requested = prepared.source_body.get("service_tier").and_then(serde_json::Value::as_str);
+        let default_tier = match prepared.route.default_service_tier.as_ref() {
+            Some(RouteServiceTier::Default(tier)) => Some(tier.as_str()),
+            _ => None,
+        };
+        let explicit_standard = prepared.source_headers.get(CLIENT_SERVICE_TIER_HEADER)
+            .is_some_and(|value| value == CLIENT_SERVICE_TIER_VALUE);
+        let adjustment = if prepared.route.chatgpt_plan {
+            requested.or(default_tier)
+                .filter(|tier| !matches!(*tier, "" | "auto" | "default"))
+                .map(|tier| (tier, "default", "official_default_only"))
+        } else if matches!(prepared.route.default_service_tier.as_ref(), Some(RouteServiceTier::MemberOverride(_))) {
+            sent.map(|tier| (requested.unwrap_or(if explicit_standard { "default" } else { "auto" }), tier, "member_speed"))
+        } else if requested.is_none() && default_tier.is_some() {
+            sent.filter(|tier| Some(*tier) == default_tier).map(|tier| ("auto", tier, "gateway_default"))
+        } else {
+            None
+        };
         let attempt = if let Some(pending) = &mut self.pending_dispatch {
             Some(&mut pending.attempt)
         } else {
             self.diagnostics.as_mut().and_then(|context| context.attempts.last_mut())
         };
         if let Some(attempt) = attempt {
-            attempt.service_tier_adaptation = requested
-                .filter(|tier| prepared.route.chatgpt_plan && !matches!(*tier, "" | "auto" | "default"))
-                .map(|tier| crate::models::codex_local_access::CodexLocalAccessServiceTierAdaptation {
-                    requested_tier: tier.to_owned(), sent_tier: "default".into(), reason: "official_default_only".into(),
+            attempt.service_tier_adaptation = adjustment
+                .map(|(requested, sent, reason)| crate::models::codex_local_access::CodexLocalAccessServiceTierAdaptation {
+                    requested_tier: requested.into(), sent_tier: sent.into(), reason: reason.into(),
                 });
         }
     }
@@ -1221,11 +1352,23 @@ impl RequestTracker {
         usage: Option<serde_json::Value>,
         error: Option<String>,
     ) {
+        use super::diagnostics::ConnectionRecoveryStopReason as StopReason;
+        self.finish_connection_recovery(if success {
+            StopReason::Recovered
+        } else {
+            match error.as_deref() {
+                Some("client_cancelled") => StopReason::ClientCancelled,
+                Some("service_stopping") => StopReason::ServiceStopping,
+                Some("request_timeout" | "upstream_total_timeout") => StopReason::RequestDeadline,
+                _ => StopReason::RequestFailed,
+            }
+        });
         self.finish_overload(status, success);
         // A later candidate may fail locally after a real upstream rejection.
         // Persist that real response under its original account, not the
         // unsent candidate or its preparation/cancellation error.
-        let (status, success, error) = if !self.dispatch_open && self.dispatch_count > 0 {
+        let network_exhausted = error.as_deref() == Some(super::network_recovery::CODE);
+        let (status, success, error) = if !network_exhausted && !self.dispatch_open && self.dispatch_count > 0 {
             self.report.as_ref().map(|report| (report.status, report.success, report.error.clone()))
                 .unwrap_or((status, success, error))
         } else {
@@ -1271,7 +1414,8 @@ impl RequestTracker {
         downstream: Option<oneshot::Receiver<DownstreamOutcome>>,
     ) -> Option<tokio::task::JoinHandle<()>> {
         let observation = self.observed_request_id.clone();
-        if self.dispatch_count == 0 {
+        let rejection = self.dispatch_count == 0;
+        if rejection && (self.peer_ip.is_none() || report.is_none() || diagnostics.is_none()) {
             report = None;
             diagnostics = None;
         }
@@ -1289,10 +1433,19 @@ impl RequestTracker {
         Some(runtime.spawn(async move {
             let _caller_permit = caller_permit;
             let _guard = PersistenceGuard(activity);
-            // Cancellation/drop must clear the exact request before slow downstream
-            // settlement or storage can delay the visible account observation.
             if let Some(request_id) = &observation {
                 host.activity_finished(request_id).await;
+            }
+            if rejection {
+                if let Some(mut report) = report {
+                    report.usage = None;
+                    report.credential_scope = false;
+                    report.diagnostics = diagnostics;
+                    if tokio::time::timeout(Duration::from_secs(5), host.record_rejection(report)).await.is_err() {
+                        eprintln!("Native API rejection persistence timed out");
+                    }
+                }
+                return;
             }
             settle_downstream(
                 &mut report,
@@ -1346,28 +1499,23 @@ impl RequestTracker {
     pub(super) async fn fail(&mut self, error: &ServiceError) {
         let dispatched = self.dispatch_open;
         self.attempt_error(error);
+        if error.code == super::network_recovery::CODE {
+            // Keep each attempt's original transport error, but expose the
+            // request-wide terminal reason without blaming a credential.
+            if let Some(report) = self.report.as_mut() {
+                report.error_message = Some(super::diagnostics::sanitize_error_text(&error.message));
+                report.credential_scope = false;
+            }
+        }
         if matches!(error.code, "blocking_capacity_timeout" | "blocking_operation_timeout") {
             tracing::warn!(target: "codex_api", request_id=%self.diagnostic_request_id(),
                 status=error.status, code=error.code, elapsed_ms=self.started.elapsed().as_millis() as u64,
                 request_bytes=?self.request_size.as_ref().map(|size| size.total_bytes),
                 upstream_attempts=self.dispatch_count, "[NativeAPI][state_timeout]");
         }
-        // Preserve the accounting boundary for requests that never dispatched.
-        // An authenticated request still belongs in the host's audit log.
-        if self.dispatch_count == 0 && self.peer_ip.is_some() {
-            if let Some(mut report) = self.report.take() {
-                report.diagnostics = self.diagnostics.take();
-                report.status = error.status;
-                report.elapsed = self.started.elapsed();
-                report.error = Some(error.code.to_string());
+        if self.dispatch_count == 0 {
+            if let Some(report) = self.report.as_mut() {
                 report.error_message = Some(super::diagnostics::sanitize_error_text(&error.message));
-                let host = self.host.clone();
-                let activity = self.activity.clone();
-                activity.tasks.fetch_add(1, Ordering::SeqCst);
-                tokio::spawn(async move {
-                    let _guard = PersistenceGuard(activity);
-                    let _ = tokio::time::timeout(Duration::from_secs(5), host.record_rejection(report)).await;
-                });
             }
         }
         if dispatched && error.retry_after.is_some() {
@@ -1399,6 +1547,10 @@ impl RequestTracker {
 
 impl Drop for RequestTracker {
     fn drop(&mut self) {
+        use super::diagnostics::ConnectionRecoveryStopReason as StopReason;
+        self.finish_connection_recovery(if self.stop.stopped() {
+            StopReason::ServiceStopping
+        } else { StopReason::ClientCancelled });
         self.finish_overload(if self.stop.stopped() { 503 } else { 499 }, false);
         if let Some(abort) = self.rebuild_abort.take() {
             abort.store(true, Ordering::Release);

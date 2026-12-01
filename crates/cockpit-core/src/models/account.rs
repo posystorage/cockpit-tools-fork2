@@ -34,6 +34,9 @@ pub struct Account {
     pub usage_updated_at: Option<i64>,
     pub created_at: i64,
     pub last_used: i64,
+    /// Antigravity 账号自定义出口代理；空 = 跟随设置中的全局代理。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_proxy_url: Option<String>,
 }
 
 impl Account {
@@ -55,6 +58,7 @@ impl Account {
             usage_updated_at: None,
             created_at: now,
             last_used: now,
+            egress_proxy_url: None,
         }
     }
 
@@ -62,7 +66,18 @@ impl Account {
         self.last_used = chrono::Utc::now().timestamp();
     }
 
-    pub fn update_quota(&mut self, quota: QuotaData) {
+    pub fn update_quota(&mut self, mut quota: QuotaData) {
+        let is_known_tier = |tier: &String| {
+            let tier = tier.trim();
+            !tier.is_empty() && !tier.eq_ignore_ascii_case("unknown")
+        };
+        quota.subscription_tier = quota.subscription_tier.filter(is_known_tier).or_else(|| {
+            self.quota
+                .as_ref()?
+                .subscription_tier
+                .clone()
+                .filter(is_known_tier)
+        });
         self.quota = Some(quota);
     }
 
