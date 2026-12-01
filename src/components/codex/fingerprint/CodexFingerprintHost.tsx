@@ -13,6 +13,7 @@ import '../pelican/pelican.css';
 import './fingerprint.css';
 
 const statusLabels = { queued: '排队中', running: '测试中', completed: '完成', partial: '部分完成', failed: '失败', cancelled: '已取消' };
+const formatProbability = (value: number) => `${(value * 100).toFixed(1)}%`;
 export function CodexFingerprintHost() {
   const state = useCodexFingerprintStore();
   const accounts = useCodexAccountStore((value) => value.accounts);
@@ -73,7 +74,7 @@ export function CodexFingerprintHost() {
       <div className="pelican-actions"><button className="btn" title="最小化，测试继续" aria-label="最小化" onClick={state.close}><Minus size={18} /></button>
         <button className="btn" title="关闭面板，测试继续" aria-label="关闭" onClick={state.close}><X size={18} /></button></div></header>
     <div className="pelican-body">
-      <p className="pelican-muted">基于 ModelTrace 数字输出统计，与内置的 {referenceMetadata.modelCount} 模型参考库比较。结果是候选库内的相似性归因，不能作为模型身份的确定证明。GPT-6.1 和 GPT-6.2 系列尚无对应校准指纹。</p>
+      <p className="pelican-muted">ModelTrace V6 · {referenceMetadata.modelCount} 个参考模型。统计归因仅供参考。</p>
       <form className="pelican-setup" onSubmit={(event) => { event.preventDefault(); if (validConcurrency) { state.configure({ concurrency: concurrencyValue }); void state.start(targets); } }}>
         <fieldset disabled={state.running} className="fingerprint-models"><legend>请求模型（可多选）</legend>
           {FINGERPRINT_MODELS.map((model) => <label key={model}><input type="checkbox" checked={state.preferences.models.includes(model)} onChange={() => toggle('models', model)} />{model}</label>)}
@@ -100,13 +101,21 @@ export function CodexFingerprintHost() {
         <div className="pelican-actions">{state.running ? <button type="button" className="btn btn-danger" disabled={state.cancelled} onClick={() => void state.cancel()}><Square size={14} />{state.cancelled ? '正在停止…' : '停止测试'}</button> : <button type="submit" className="btn btn-primary" disabled={loading || !!loadError || !validConcurrency || !selected.length || !state.preferences.models.length}>开始指纹测试</button>}</div>
       </form>
       {!!state.results.length && <section className="fingerprint-results"><h3 aria-live="polite">测试结果 · {done}/{state.results.length}</h3>
-        <div className="fingerprint-table-wrap"><table><thead><tr><th>账号 / 上游</th><th>请求模型</th><th>状态 / 有效样本</th><th>最接近的参考模型</th><th>候选概率</th></tr></thead><tbody>
-          {state.results.map((item) => <tr key={item.id}><td>{mask(item.targetLabel)}</td><td>{item.model}</td><td>{statusLabels[item.status]}<br />{item.analysis?.used_outputs || 0}/{item.requestedSamples}</td><td>{item.analysis?.prediction_name || '—'}
+        <div className="fingerprint-table-wrap"><table><thead><tr><th>账号 / 上游</th><th>请求模型</th><th>状态 / 有效样本</th><th>归因结果</th><th>归因概率</th><th>未知来源概率</th></tr></thead><tbody>
+          {state.results.map((item) => {
+            const analysis = item.analysis;
+            const accepted = analysis?.decision === 'accept' && analysis.accepted_model;
+            return <tr key={item.id}><td>{mask(item.targetLabel)}</td><td>{item.model}</td><td>{statusLabels[item.status]}<br />{analysis?.used_outputs || 0}/{item.requestedSamples}</td><td>{analysis ? (accepted ? analysis.accepted_model_name : '拒绝归因') : '—'}
             <details><summary>详情</summary>
-              {item.analysis && <><p>模型家族：{item.analysis.family_prediction_name}（{(item.analysis.family_probability * 100).toFixed(1)}%）</p>{item.analysis.results.slice(0, 3).map((candidate) => <p key={candidate.model}>{candidate.display_name}：{(candidate.probability * 100).toFixed(1)}%</p>)}</>}
+              {analysis && <>
+                {!accepted && analysis.reject_reason_zh && <p>{analysis.reject_reason_zh}</p>}
+                <p>库内领先家族：{analysis.family_prediction_name}（{formatProbability(analysis.family_probability)}）</p>
+                {analysis.results.slice(0, 3).map((candidate) => <p key={candidate.model}>{candidate.display_name}：{formatProbability(candidate.probability)}</p>)}
+              </>}
               {item.error && <p className="pelican-field-error">{item.error}</p>}
               {item.samples.map((sample, index) => <details key={sample.challenge.id}><summary>样本 {index + 1}{sample.error ? ' · 失败' : ''}{sample.responseModel ? ' · 返回模型字段：' + sample.responseModel : ''}</summary><pre>{sample.error || sample.reply}</pre></details>)}
-            </details></td><td>{item.analysis ? (item.analysis.probability * 100).toFixed(1) + '%' : '—'}</td></tr>)}
+            </details></td><td>{accepted && analysis ? formatProbability(analysis.probability) : '—'}</td><td>{analysis ? formatProbability(analysis.unknown_probability) : '—'}</td></tr>;
+          })}
         </tbody></table></div></section>}
     </div>
   </section></div>, document.body);

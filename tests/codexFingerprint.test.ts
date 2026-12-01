@@ -7,6 +7,7 @@ import { generateChallenges } from '../src/vendor/modeltrace/challenge-browser.j
 import { analyzeGlobalOutputs } from '../src/vendor/modeltrace/fingerprint-core.js';
 import bank from '../src/vendor/modeltrace/unified_bank.json';
 import referenceMetadata from '../src/vendor/modeltrace/metadata.json';
+import knownSolSample from './fixtures/modeltrace-v6-gpt-6.1-sol.json';
 import type { CodexAccount } from '../src/types/codex.ts';
 import type { CodexModelProvider } from '../src/services/codexModelProviderService.ts';
 import { FINGERPRINT_MODELS } from '../src/types/codexFingerprint.ts';
@@ -19,13 +20,15 @@ test('the complete pinned ModelTrace bank and scorer match their shipped integri
     ['fingerprint-core.js', referenceMetadata.scorerSha256],
     ['challenge-browser.js', referenceMetadata.challengeSha256],
   ]) assert.equal(hash(bytes(file).toString().replaceAll('\r\n', '\n')), expected);
-  assert.equal(referenceMetadata.sourceCommit, '6cd4a8ff0f3f4e49d6d6969dd2fbadfa1569fde2');
+  assert.equal(referenceMetadata.sourceCommit, '09a0ae5009d943aa6cb5dd3c914b83b7e70826ac');
   assert.equal(bank.models.length, referenceMetadata.modelCount);
   assert.equal(bank.built_at, referenceMetadata.builtAt);
-  assert.deepEqual(bank.robust.model_order, bank.models.map((model) => model.id));
+  assert.deepEqual([...bank.v6_portable.present_sources].sort(), bank.models.map((model) => model.id).sort());
   assert.ok(bank.models.some((model) => model.id === 'claude-sonnet-5-5'));
   assert.ok(bank.models.some((model) => model.id === 'claude-haiku-5-5'));
-  assert.ok(!bank.models.some((model) => model.id.startsWith('gpt-6.1-')));
+  for (const id of ['gpt-5.5', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6.2-sol', 'gpt-6.2-astra']) {
+    assert.ok(bank.models.some((model) => model.id === id), id);
+  }
   assert.deepEqual(Object.keys(bank.calibration).sort(), ['1', '2', '3']);
   assert.equal(readFileSync(new URL('../public/licenses/ModelTrace-LICENSE.txt', import.meta.url), 'utf8').replaceAll('\r\n', '\n'),
     bytes('LICENSE').toString().replaceAll('\r\n', '\n'));
@@ -146,8 +149,23 @@ test('one, two, and three samples use the corresponding reference calibration', 
     const result = analyzeGlobalOutputs(challenges.map((challenge) => ({ text, expected_count: challenge.expected_count })), bank);
     assert.equal(result.used_outputs, count);
     assert.ok(result.results.every((item) => Number.isFinite(item.probability)));
-    assert.ok(Math.abs(result.results.reduce((sum, item) => sum + item.probability, 0) - 1) < 1e-10);
+    assert.ok(Math.abs(result.results.reduce((sum, item) => sum + item.probability, result.unknown_probability) - 1) < 1e-10);
   }
+});
+test('V6 accepts the pinned Sol reference and rejects an out-of-bank pattern with a ranked candidate', () => {
+  const accepted = analyzeGlobalOutputs([knownSolSample], bank);
+  assert.equal(accepted.decision, 'accept');
+  assert.equal(accepted.accepted_model, 'gpt-6.1-sol');
+  assert.equal(accepted.reject_reason_zh, null);
+
+  const text = Array.from({ length: 312 }, (_, i) => 1 + ((i * 79) % 355)).join(', ');
+  const rejected = analyzeGlobalOutputs([{ text, expected_count: 312 }], bank);
+  assert.equal(rejected.used_outputs, 1);
+  assert.equal(rejected.decision, 'reject');
+  assert.equal(rejected.accepted_model, null);
+  assert.ok(rejected.prediction);
+  assert.ok(rejected.reject_reason_zh);
+  assert.ok(rejected.unknown_probability > 0.9);
 });
 test('refusals and truncated numeric samples cannot become complete results', () => {
   assert.throws(() => analyzeGlobalOutputs([{ text: 'I cannot answer', expected_count: 300 }], bank));

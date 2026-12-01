@@ -19,6 +19,11 @@ export interface FingerprintChallenge { id: string; prompt: string; expected_cou
 export interface FingerprintProbe { reply: string; responseModel?: string; responseId?: string }
 export interface FingerprintAnalysis {
   prediction: string; prediction_name: string; probability: number; used_outputs: number;
+  decision: 'accept' | 'reject';
+  accepted_model: string | null;
+  accepted_model_name: string;
+  reject_reason_zh: string | null;
+  unknown_probability: number;
   family_prediction_name: string; family_probability: number;
   results: { model: string; display_name: string; probability: number; profile_similarity: number }[];
   diagnostics: { index: number; parsed_numbers: number; minimum_numbers: number; accepted: boolean }[];

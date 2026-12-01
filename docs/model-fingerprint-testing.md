@@ -20,12 +20,12 @@ API 上游按保存的 Responses、Chat Completions 或 Anthropic 协议和显�
 供应商已删除 Key 的排除记录也适用于关联的 API 账号，避免删除后从指纹列表重新出现。
 
 算法与参考库来自 ModelTrace，固定来源版本和 MIT 许可见 src/vendor/modeltrace/README.md。
-当前固定提交为 `6cd4a8ff0f3f4e49d6d6969dd2fbadfa1569fde2`；统一参考库包含 18 个候选，
-新增 Claude Sonnet 5.5 和 Haiku 5.5，并整体保留对应的 robust 空间及 1/2/3 样本校准。
-请求选项仍为上述七个模型，`gpt-5.5` 不作为请求选项；参考候选不裁剪或改名。
+当前固定提交为 `09a0ae5009d943aa6cb5dd3c914b83b7e70826ac`。V6 参考库包含 22 个候选，
+新增 GPT-6.1 Sol、GPT-6.1 Terra、GPT-6.2 Sol 和 GPT-6.2 Astra。
+请求选项沿用上表，`gpt-5.5` 仅保留在历史参考库。
 参考库和分析代码随应用打包，分析在本地进行，不上传凭据或回答到 ModelTrace。
-候选概率是参考库内的统计归因，不是模型身份的确定证明；返回的 model 字段只作单独展示。
-GPT-6.1 Sol、GPT-6.2 Sol 和 GPT-6.2 Astra 可手动选择。固定参考库没有 GPT-6.1 或 GPT-6.2 的校准指纹，分析仍在既有 18 个候选内进行。
+结果显示归因结果和未知来源概率。未达到归因条件时显示“拒绝归因”，详情仍可查看拒判原因和候选排名。
+指纹结果是统计估计；上游响应的 `model` 字段仍在样本详情单独展示。
 未集成 ModelTrace Guard 任务监测插件、hooks 或自动额外采样。
 
 本版不修改额度耗尽提示窗口隐藏功能。
