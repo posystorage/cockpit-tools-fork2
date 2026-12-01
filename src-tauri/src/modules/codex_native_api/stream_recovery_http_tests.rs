@@ -798,11 +798,30 @@ async fn private_bootstrap_retry_preserves_published_metadata_recovery() {
     fixture.source.early_failure.store(true, Ordering::SeqCst);
     let output = fixture.request(&body()).await;
     assert!(output.contains("upstream_stream_error"), "{output}");
-    assert_eq!(
-        fixture.source.requests.lock().unwrap().len(),
-        4,
-        "one private bootstrap retry and two post-publication reopens"
-    );
+    assert!(output.contains("response.created"), "{output}");
+    {
+        let requests = fixture.source.requests.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            4,
+            "one private bootstrap retry and two post-publication reopens"
+        );
+        assert!(requests.iter().all(|request| request == &requests[0]));
+    }
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn private_bootstrap_retry_on_changed_credentials_cannot_arm_published_recovery() {
+    let mut bootstrap = policy();
+    bootstrap.bootstrap_retries = 1;
+    let fixture = Fixture::new(String::new(), true, bootstrap, false, true).await;
+    fixture.source.early_failure.store(true, Ordering::SeqCst);
+    fixture.host.change_headers.store(true, Ordering::SeqCst);
+    let output = fixture.request(&body()).await;
+    assert!(output.contains("response.created"), "{output}");
+    assert!(output.contains("upstream_stream_error"), "{output}");
+    assert_eq!(fixture.source.requests.lock().unwrap().len(), 2);
     fixture.shutdown().await;
 }
 

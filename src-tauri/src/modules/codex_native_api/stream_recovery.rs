@@ -136,6 +136,24 @@ impl Candidate {
         }))
     }
 
+    pub(super) fn after_private_bootstrap(
+        &self,
+        prepared: &Prepared,
+        effective: &Value,
+        request: &reqwest::Request,
+    ) -> Option<Box<Self>> {
+        if !self.same_route(&prepared.route)
+            || self.request.method() != request.method()
+            || self.request.url() != request.url()
+            || self.request.body().and_then(reqwest::Body::as_bytes)
+                != request.body().and_then(reqwest::Body::as_bytes)
+        {
+            return None;
+        }
+        // Freeze the request that is actually sent, including its current headers.
+        Self::capture(prepared, effective, request)
+    }
+
     fn same_route(&self, route: &Route) -> bool {
         let old = &self.route;
         old.account_id == route.account_id

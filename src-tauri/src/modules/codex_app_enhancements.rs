@@ -822,7 +822,12 @@ mod tests {
         assert!(script.contains("\"apiKeyAuthVerified\":true"));
         assert!(script.contains("\"quotaCompat\":false"));
         assert!(script.contains("\"apiService\":true"));
-        assert!(!script.contains("__cockpitQuotaState"));
+        assert!(script.contains("\"managedApiQuota\":false"));
+        // A reference for disposing a retired adapter is allowed; no shared
+        // cache adapter should be defined or installed in the startup script.
+        assert!(!script.contains("__cockpitQuotaState ="));
+        assert!(!script.contains("__cockpitQuotaState.install"));
+        assert!(!script.contains("setQueryData("));
         assert!(script.contains("__cockpitStartupPreloadStarted"));
         assert!(script.contains("document-already-started"));
     }

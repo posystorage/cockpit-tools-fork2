@@ -75,6 +75,7 @@ pub(super) struct RequestTracker {
     pub(super) stream_bootstrap_retries: u8,
     pub(super) stream_metadata_retry: bool,
     pub(super) stream_recovery: Option<Box<super::stream_recovery::Candidate>>,
+    pub(super) private_bootstrap_candidate: Option<Box<super::stream_recovery::Candidate>>,
     stream_recovery_captured: bool,
     pub(super) quota_exhausted_accounts: std::collections::HashSet<String>,
     quota_exhausted_attempt: Option<usize>,
@@ -228,6 +229,7 @@ impl RequestTracker {
             stream_bootstrap_retries: 0,
             stream_metadata_retry: false,
             stream_recovery: None,
+            private_bootstrap_candidate: None,
             stream_recovery_captured: false,
             quota_exhausted_accounts: Default::default(),
             quota_exhausted_attempt: None,
@@ -283,6 +285,7 @@ impl RequestTracker {
         self.stream_bootstrap_retries = 0;
         self.stream_metadata_retry = false;
         self.stream_recovery = None;
+        self.private_bootstrap_candidate = None;
         self.stream_recovery_captured = false;
         self.quota_exhausted_accounts.clear();
         self.quota_exhausted_attempt = None;
@@ -582,15 +585,19 @@ impl RequestTracker {
         self.dispatch_count
     }
 
-    /// Only the first actual dispatch can arm this one-shot body recovery.
-    /// Generic rollback leaves the latch in place. A confirmed initial
-    /// connection failure can restore its unused eligibility.
+    /// The first actual dispatch can arm body recovery. A private bootstrap
+    /// retry can carry that eligibility forward on the same route and payload.
+    /// Generic rollback leaves the latch in place.
     pub(super) fn capture_stream_recovery(
         &mut self,
         prepared: &super::mapping::Prepared,
         body: &serde_json::Value,
         request: &reqwest::Request,
     ) {
+        if let Some(candidate) = self.private_bootstrap_candidate.take() {
+            self.stream_recovery = candidate.after_private_bootstrap(prepared, body, request);
+            return;
+        }
         if self.stream_recovery_captured {
             return;
         }

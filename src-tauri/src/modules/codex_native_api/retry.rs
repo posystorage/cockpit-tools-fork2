@@ -1184,6 +1184,12 @@ pub(super) async fn retry_stream_bootstrap(
     deadline: Deadline,
     error: &ServiceError,
 ) -> Result<(), ServiceError> {
+    // Only the private bootstrap path can transfer the existing capture.
+    // The next dispatch consumes it, even if that dispatch later fails.
+    tracker.private_bootstrap_candidate = tracker
+        .stream_recovery
+        .take()
+        .filter(|_| super::stream_recovery::recoverable_disconnect(error));
     tracker.attempt_error(error);
     tracker.stream_bootstrap_retries += 1;
     let recovery = tracker.network_recovery.clone();
