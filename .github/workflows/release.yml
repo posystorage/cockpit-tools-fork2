@@ -499,7 +499,7 @@ jobs:
     needs:
       - prepare-release
       - prepare-frontend
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 120
     permissions:
       contents: write
@@ -693,7 +693,7 @@ jobs:
     needs:
       - prepare-release
       - prepare-frontend
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     timeout-minutes: 120
     permissions:
       contents: write
@@ -888,7 +888,7 @@ jobs:
       - prepare-release
       - build-macos-aarch64
       - build-macos-x86_64
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     timeout-minutes: 120
     permissions:
       contents: write
