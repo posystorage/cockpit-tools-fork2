@@ -44,7 +44,7 @@ test('GPT-6.1 Sol selection survives preference restoration and matches the back
 });
 
 test('first launch selects exactly the requested models and no accounts', () => {
-  assert.deepEqual(normalizeFingerprintPreferences(), { targetIds: [], models: ['gpt-5.6-sol', 'gpt-6-sol', 'gpt-6-astra'], concurrency: 3, samples: 3 });
+  assert.deepEqual(normalizeFingerprintPreferences(), { targetIds: [], models: ['gpt-6.2-sol', 'gpt-6.2-astra'], concurrency: 3, samples: 3 });
 });
 
 test('deleted provider keys are not resurrected by standalone account targets', async () => {
