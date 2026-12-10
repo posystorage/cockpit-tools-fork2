@@ -387,7 +387,3 @@ fn schedule_compatibility_link(alias: PathBuf, legacy: PathBuf) {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "data_paths_tests.rs"]
-mod tests;

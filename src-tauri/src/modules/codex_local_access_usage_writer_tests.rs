@@ -31,6 +31,47 @@ fn write(id: &str, epoch: u64) -> UsageLogWrite {
     }
 }
 
+#[test]
+fn missing_terra_price_backfill_preserves_existing_snapshots_and_revision() {
+    let (_dir, mut conn) = logs();
+    for (key, snapshot) in [("missing", 0.0), ("priced", 9.0)] {
+        conn.execute(
+            "INSERT INTO request_logs (event_key, timestamp, model_id, input_tokens, total_tokens,
+              model_pricing_version, input_usd_per_million, output_usd_per_million, estimated_cost_usd)
+             VALUES (?1, 1700000000000, 'gpt-6.1-terra', 100000, 100000, 42, ?2, ?2, ?3)",
+            params![key, snapshot, snapshot * 0.1],
+        )
+        .unwrap();
+    }
+    let collection: CodexLocalAccessCollection = serde_json::from_value(json!({
+        "enabled": false, "port": 1455, "apiKey": "fixture", "accountIds": [],
+        "createdAt": 1, "updatedAt": 1, "modelPricingVersion": 42
+    }))
+    .unwrap();
+    assert!(should_recover_missing_terra_prices(&collection));
+    let models = vec!["gpt-6.1-terra".into()];
+    let mut cursors = request_log_reprice_model_cursors(&conn, Some(&models)).unwrap();
+    let rows = read_request_log_reprice_batch(&conn, &mut cursors, 100, Some(42), true).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].event_key, "missing");
+    let updates = compute_request_log_reprice_updates(rows, Some(&collection));
+    assert_eq!(updates[0].model_pricing_version, 42);
+    assert!((updates[0].estimated_cost_usd - 0.1).abs() < 1e-9);
+    write_request_log_reprice_updates(&mut conn, &updates).unwrap();
+    assert_eq!(
+        count_request_logs_for_model_ids(&conn, Some(&models), Some(42), true).unwrap(),
+        0
+    );
+    let prior: f64 = conn
+        .query_row(
+            "SELECT estimated_cost_usd FROM request_logs WHERE event_key = 'priced'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!((prior - 0.9).abs() < 1e-9);
+}
+
 fn finish_writes(conn: &Connection, batch: &[UsageLogWrite], epoch: u64) {
     let mut cursor = 0;
     let mut retries = 0;

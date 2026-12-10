@@ -353,12 +353,14 @@ test('live quota keeps shared usage and its setter intact while refreshing send 
   assert.equal(client.setQueryData, setter);
 });
 
+const capabilityFixture = `
+var definitions={dictation:{accessPolicy:"workspace-dictation",configFeatures:[{key:"in_app_dictation"}]}};
+function nativeDictationAllowed(host){return host.authMethod==="chatgpt"&&navigator.mediaDevices!=null}
+async function nativeTranscribe(blob,host){return host.transcribe(blob)}
+`;
+
 function bundleBrowser() {
   const result = load(), { context } = result, listeners = new Map(), elements = [], blobs = new Map(), revoked = [];
-  const nativeTest = fs.readFileSync(path.join(__dirname, 'native_dictation.test.cjs'), 'utf8');
-  const fixtureMatch = /const fixture = (`[\s\S]*?`);\r?\n\r?\nfunction load/.exec(nativeTest);
-  assert.ok(fixtureMatch, 'native capability fixture must remain available');
-  const capabilityFixture = vm.runInNewContext(fixtureMatch[1]);
   let serial = 0;
   Object.assign(context, { Blob, AbortSignal, setTimeout, clearTimeout, name: 'existing-name',
     location: { protocol: 'app:', hostname: '-' },

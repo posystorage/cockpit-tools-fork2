@@ -30,9 +30,10 @@ mod ssh_reconnect;
 pub(crate) async fn refresh_ssh_connection(
     server: &crate::models::ssh_server::SshServer,
     account: &CodexAccount,
+    bundle: &codex_account::CodexAccountProjectionBundle,
     wait_for_desktop: bool,
 ) -> Result<bool, String> {
-    ssh_reconnect::refresh(server, account, wait_for_desktop).await
+    ssh_reconnect::refresh(server, account, bundle, wait_for_desktop).await
 }
 
 pub(crate) fn remote_key_session_metrics(conn: &rusqlite::Connection, key: &str,
@@ -60,7 +61,8 @@ pub(crate) use resume::{
 #[path = "codex_app_injection_activity.rs"]
 mod activity;
 pub(crate) use activity::{
-    capture_before_desktop_stop, capture_default_desktop_thread, default_desktop_activity,
+    capture_before_desktop_stop, capture_default_desktop_thread,
+    capture_desktop_thread_for_guardian_repair, default_desktop_activity,
     record_after_desktop_stop, reopen_desktop_thread_after_switch, DesktopActivity,
 };
 
@@ -3528,6 +3530,10 @@ async fn run_auth_diagnostic_loop(
 }
 
 include!("codex_app_injection_quota.rs");
+
+#[cfg(test)]
+#[path = "codex_app_quota_preferences_tests.rs"]
+mod quota_preferences_tests;
 fn profile_has_managed_api_service(dir: &Path) -> bool {
     // Recognize an existing Cockpit takeover, not an arbitrary localhost provider.
     let Ok(content) = fs::read_to_string(dir.join("config.toml")) else {
@@ -4116,9 +4122,4 @@ async fn run_injection_loop(
         }
         tokio::time::sleep(INJECTION_INTERVAL).await;
     }
-}
-
-#[cfg(test)]
-mod tests {
-    include!("codex_app_injection_tests.rs");
 }

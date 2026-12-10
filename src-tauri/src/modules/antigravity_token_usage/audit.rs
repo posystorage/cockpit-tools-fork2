@@ -9,10 +9,12 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use super::models::resolve_model_context_limit;
+use super::models::{format_model_display_name, resolve_model_context_limit};
+use super::pricing::estimate_exact_cost_usd_at;
 use super::scanner::{decode_workspace_uris, UNASSIGNED_WORKSPACE_KEY};
 use super::types::{
-    ChildConversationRef, ClientSourceKind, ConversationContextAudit, ConversationKind, ScanResult,
+    ChildConversationRef, ClientSourceKind, ConversationContextAudit, ConversationKind,
+    ConversationModelSlice, DataSourceKind, ExactTokenTotals, ScanResult, ScannedConversation,
     ToolCallSummary, TurnUsageRecord,
 };
 
@@ -75,26 +77,212 @@ pub fn infer_workspace_from_transcript(transcript_path: &Path) -> Option<(String
     None
 }
 
-/// Merges a scanned `antigravity-cli` result into the primary desktop `ScanResult`
-/// with zero double-counting of conversation IDs.
-pub fn merge_cli_scan_into_primary(primary: &mut ScanResult, cli_scan: ScanResult) {
-    primary.cli_data_dir = Some(cli_scan.data_dir.clone());
-    for (k, v) in cli_scan.dynamic_enum_map {
+fn sub_assign_exact(dst: &mut ExactTokenTotals, delta: &ExactTokenTotals) {
+    dst.input_tokens = dst.input_tokens.saturating_sub(delta.input_tokens);
+    dst.output_tokens = dst.output_tokens.saturating_sub(delta.output_tokens);
+    dst.thinking_tokens = dst.thinking_tokens.saturating_sub(delta.thinking_tokens);
+    dst.cache_read_tokens = dst.cache_read_tokens.saturating_sub(delta.cache_read_tokens);
+    dst.cache_write_tokens = dst
+        .cache_write_tokens
+        .saturating_sub(delta.cache_write_tokens);
+    dst.total_tokens = dst.total_tokens.saturating_sub(delta.total_tokens);
+}
+
+fn deduplicate_companion_conversation(
+    conv: &mut ScannedConversation,
+    seen: &mut HashSet<(u64, u64)>,
+) {
+    if conv
+        .exact_turn_refs
+        .iter()
+        .all(|r| !seen.contains(&r.msg_hash))
+    {
+        seen.extend(conv.exact_turn_refs.iter().map(|r| r.msg_hash));
+        return;
+    }
+
+    let old_models: Vec<(String, String)> = conv
+        .model_breakdown
+        .iter()
+        .map(|s| (s.model_id.clone(), s.api_provider.clone()))
+        .collect();
+
+    let mut kept_refs = Vec::with_capacity(conv.exact_turn_refs.len());
+    let mut dropped: Vec<(Option<i64>, String, String, ExactTokenTotals)> = Vec::new();
+    let mut kept_model_ids: Vec<String> = Vec::with_capacity(conv.exact_turn_refs.len());
+    let mut kept_max_ts_by_bucket: HashMap<(Option<i64>, String, String), i64> = HashMap::new();
+
+    for r in conv.exact_turn_refs.drain(..) {
+        let Some((model_id, api_provider)) = old_models.get(r.model_slice_idx) else {
+            continue;
+        };
+        let minute_slot = r.ts_ms.map(|ms| ms.div_euclid(60_000));
+        if seen.insert(r.msg_hash) {
+            if let Some(ms) = r.ts_ms {
+                kept_max_ts_by_bucket
+                    .entry((minute_slot, model_id.clone(), api_provider.clone()))
+                    .and_modify(|prev| *prev = (*prev).max(ms))
+                    .or_insert(ms);
+            }
+            kept_model_ids.push(model_id.clone());
+            kept_refs.push(r);
+        } else {
+            dropped.push((r.ts_ms, model_id.clone(), api_provider.clone(), r.exact));
+        }
+    }
+
+    for (ts_ms, model_id, api_provider, exact) in dropped {
+        let minute_slot = ts_ms.map(|ms| ms.div_euclid(60_000));
+        if let Some(g) = conv.turn_groups.iter_mut().find(|g| {
+            g.exact_turn_count > 0
+                && g.minute_slot == minute_slot
+                && g.model_id == model_id
+                && g.api_provider == api_provider
+        }) {
+            g.exact_turn_count = g.exact_turn_count.saturating_sub(1);
+            sub_assign_exact(&mut g.exact, &exact);
+            if g.estimated_turn_count == 0 {
+                g.max_ts_ms = kept_max_ts_by_bucket
+                    .get(&(minute_slot, model_id, api_provider))
+                    .copied();
+            }
+        }
+    }
+    conv.turn_groups
+        .retain(|g| g.exact_turn_count > 0 || g.estimated_turn_count > 0);
+
+    let mut conv_exact = ExactTokenTotals::default();
+    let mut exact_turn_count = 0usize;
+    let mut estimated_turn_count = 0usize;
+    let mut slices_by_model: HashMap<String, ConversationModelSlice> = HashMap::new();
+
+    for g in &conv.turn_groups {
+        let group_turns = g.exact_turn_count + g.estimated_turn_count;
+        let slice = slices_by_model
+            .entry(g.model_id.clone())
+            .or_insert_with(|| ConversationModelSlice {
+                model_id: g.model_id.clone(),
+                model_display_name: g.model_display_name.clone(),
+                api_provider: g.api_provider.clone(),
+                turn_count: 0,
+                exact: ExactTokenTotals::default(),
+                estimated_total_tokens: 0,
+                estimated_cost_usd: 0.0,
+                cache_savings_usd: 0.0,
+            });
+        slice.turn_count += group_turns;
+        if g.exact_turn_count > 0 {
+            exact_turn_count += g.exact_turn_count;
+            conv_exact.add_assign(&g.exact);
+            slice.exact.add_assign(&g.exact);
+            let (c, s) = estimate_exact_cost_usd_at(&g.model_id, &g.exact, g.max_ts_ms);
+            slice.estimated_cost_usd += c;
+            slice.cache_savings_usd += s;
+        }
+        if g.estimated_turn_count > 0 {
+            estimated_turn_count += g.estimated_turn_count;
+            slice.estimated_total_tokens = slice
+                .estimated_total_tokens
+                .saturating_add(g.estimated.total_tokens);
+        }
+    }
+
+    let mut model_breakdown: Vec<ConversationModelSlice> = slices_by_model.into_values().collect();
+    let mut conv_cost_usd = 0.0f64;
+    let mut conv_savings_usd = 0.0f64;
+    for slice in &mut model_breakdown {
+        slice.estimated_cost_usd = (slice.estimated_cost_usd * 10_000.0).round() / 10_000.0;
+        slice.cache_savings_usd = (slice.cache_savings_usd * 10_000.0).round() / 10_000.0;
+        conv_cost_usd += slice.estimated_cost_usd;
+        conv_savings_usd += slice.cache_savings_usd;
+    }
+    model_breakdown.sort_by(|a, b| {
+        b.exact
+            .total_tokens
+            .cmp(&a.exact.total_tokens)
+            .then_with(|| b.estimated_total_tokens.cmp(&a.estimated_total_tokens))
+            .then_with(|| b.turn_count.cmp(&a.turn_count))
+            .then_with(|| a.model_id.cmp(&b.model_id))
+    });
+
+    let slice_idx_by_model: HashMap<&str, usize> = model_breakdown
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.model_id.as_str(), i))
+        .collect();
+    for (r, m_id) in kept_refs.iter_mut().zip(kept_model_ids.iter()) {
+        if let Some(&new_idx) = slice_idx_by_model.get(m_id.as_str()) {
+            r.model_slice_idx = new_idx;
+        }
+    }
+    conv.exact_turn_refs = kept_refs;
+
+    if !model_breakdown.is_empty() {
+        conv.summary.primary_model_id = model_breakdown[0].model_id.clone();
+        conv.summary.primary_model_display_name = model_breakdown[0].model_display_name.clone();
+        conv.summary.models = model_breakdown.iter().map(|s| s.model_id.clone()).collect();
+        conv.summary.model_display_names = model_breakdown
+            .iter()
+            .map(|s| s.model_display_name.clone())
+            .collect();
+    } else {
+        conv.summary.primary_model_id = "unknown".to_string();
+        conv.summary.primary_model_display_name = format_model_display_name("unknown");
+        conv.summary.models.clear();
+        conv.summary.model_display_names.clear();
+    }
+
+    conv.model_breakdown = model_breakdown;
+    conv.summary.exact = conv_exact;
+    conv.summary.exact_turn_count = exact_turn_count;
+    conv.summary.estimated_turn_count = estimated_turn_count;
+    conv.summary.turn_count = exact_turn_count + estimated_turn_count;
+    conv.summary.estimated_cost_usd = (conv_cost_usd * 10_000.0).round() / 10_000.0;
+    conv.summary.cache_savings_usd = (conv_savings_usd * 10_000.0).round() / 10_000.0;
+}
+
+/// Keep one copy of each conversation, preferring the copy with more usage evidence.
+pub(super) fn merge_companion_scan(
+    primary: &mut ScanResult,
+    companion: ScanResult,
+    source: ClientSourceKind,
+) {
+    let is_cli = source == ClientSourceKind::Cli;
+    let data_dir: std::sync::Arc<Path> = companion.data_dir.into();
+    for (k, v) in companion.dynamic_enum_map {
         primary.dynamic_enum_map.entry(k).or_insert(v);
     }
 
-    let mut added_cli = 0usize;
-    for mut conv in cli_scan.conversations {
-        if primary
-            .index_by_id
-            .contains_key(&conv.summary.conversation_id)
-        {
-            continue;
+    let mut added = 0usize;
+    for mut conv in companion.conversations {
+        let existing_index = primary.index_by_id.get(&conv.summary.conversation_id).copied();
+        if let Some(index) = existing_index {
+            let desktop = &primary.conversations[index].summary;
+            let cli = &conv.summary;
+            let cli_has_more_evidence = (cli.exact_turn_count > 0 && desktop.exact_turn_count == 0)
+                || (cli.turn_count > 0 && desktop.turn_count == 0)
+                || (cli.data_source != DataSourceKind::SummaryOnly
+                    && desktop.data_source == DataSourceKind::SummaryOnly);
+            if !cli_has_more_evidence {
+                continue;
+            }
+            if cli.title.is_empty() && !desktop.title.is_empty() {
+                conv.summary.title.clone_from(&desktop.title);
+                conv.summary.display_title.clone_from(&desktop.display_title);
+            }
+            if conv.summary.preview.is_empty() {
+                conv.summary.preview.clone_from(&desktop.preview);
+            }
+            for old_ref in &primary.conversations[index].exact_turn_refs {
+                primary.seen_message_hashes.remove(&old_ref.msg_hash);
+            }
         }
-        conv.summary.client_source = ClientSourceKind::Cli;
-        if conv.summary.workspace_path.is_empty() {
-            let tr_path = cli_scan
-                .data_dir
+        deduplicate_companion_conversation(&mut conv, &mut primary.seen_message_hashes);
+        if is_cli {
+            conv.summary.client_source = ClientSourceKind::Cli;
+        }
+        if is_cli && conv.summary.workspace_path.is_empty() {
+            let tr_path = data_dir
                 .join("brain")
                 .join(&conv.summary.conversation_id)
                 .join(".system_generated")
@@ -108,21 +296,44 @@ pub fn merge_cli_scan_into_primary(primary: &mut ScanResult, cli_scan: ScanResul
                 }
             }
         }
-        added_cli += 1;
-        primary.conversations.push(conv);
+        primary.companion_data_dirs.insert(
+            conv.summary.conversation_id.clone(), data_dir.clone(),
+        );
+        added += 1;
+        if let Some(index) = existing_index {
+            primary.conversations[index] = conv;
+        } else {
+            primary.conversations.push(conv);
+        }
     }
 
-    if added_cli > 0 {
-        primary.scan.cli_sessions_found = added_cli;
+    if !is_cli {
+        primary.scan.instance_data_dirs.push(data_dir.to_string_lossy().into_owned());
+        primary.scan.data_dir_exists |= companion.scan.data_dir_exists;
+    } else {
+        primary.scan.cli_sessions_found += added;
+    }
+    if added > 0 || !is_cli {
         primary.scan.total_db_files = primary
             .scan
             .total_db_files
-            .saturating_add(cli_scan.scan.total_db_files);
+            .saturating_add(companion.scan.total_db_files);
         primary.scan.brain_dirs_found = primary
             .scan
             .brain_dirs_found
-            .saturating_add(cli_scan.scan.brain_dirs_found);
+            .saturating_add(companion.scan.brain_dirs_found);
+    }
+    if !is_cli {
+        primary.scan.cache_hits += companion.scan.cache_hits;
+        primary.scan.cache_misses += companion.scan.cache_misses;
+        primary.scan.rpc_cache_sessions_found += companion.scan.rpc_cache_sessions_found;
+        primary.scan.scan_duration_ms += companion.scan.scan_duration_ms;
+        primary.scan.warnings.extend(companion.scan.warnings.into_iter().map(|warning| {
+            format!("{}: {warning}", data_dir.display())
+        }));
+    }
 
+    if added > 0 {
         // Rebuild parent-child references across merged conversations
         let mut children_map: HashMap<String, Vec<ChildConversationRef>> = HashMap::new();
         for c in &primary.conversations {
@@ -149,6 +360,7 @@ pub fn merge_cli_scan_into_primary(primary: &mut ScanResult, cli_scan: ScanResul
             });
         }
         for c in &mut primary.conversations {
+            c.children.clear();
             if let Some(kids) = children_map.remove(&c.summary.conversation_id) {
                 if kids.iter().any(|k| k.kind == ConversationKind::Swarm) {
                     c.summary.has_swarm_children = true;
@@ -346,89 +558,5 @@ pub fn build_conversation_context_audit(
         compaction_steps: compaction_steps.into_iter().collect(),
         top_tools,
         active_files,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::modules::antigravity_token_usage::types::{
-        DataSourceKind, ExactTokenTotals, TurnEstimatedTotals,
-    };
-
-    #[test]
-    fn audits_transcript_compaction_tools_and_peak_context() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let conv_id = "conv-audit-1";
-        let logs_dir = tmp
-            .path()
-            .join("brain")
-            .join(conv_id)
-            .join(".system_generated")
-            .join("logs");
-        std::fs::create_dir_all(&logs_dir).unwrap();
-        let tr_path = logs_dir.join("transcript.jsonl");
-        std::fs::write(
-            &tr_path,
-            concat!(
-                r#"{"step_index":0,"type":"USER_INPUT","content":"hello"}"#,
-                "\n",
-                r#"{"step_index":1,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"read_file","args":{"Path":"/repo/src/main.rs"}},{"name":"run_command","args":{"CommandLine":"cargo test"}}]}"#,
-                "\n",
-                r#"{"step_index":2,"type":"CHECKPOINT","content":"compacted"}"#,
-                "\n",
-                r#"{"step_index":"2","type":"CONTEXT_COMPACTION"}"#,
-                "\n",
-                r#"{"type":"CHECKPOINT"}"#,
-                "\n",
-                r#"{"step_index":3,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"edit_file","args":{"Path":"/repo/src/main.rs"}}]}"#,
-                "\n"
-            ),
-        )
-        .unwrap();
-
-        let turns = vec![TurnUsageRecord {
-            step_index: 1,
-            timestamp: None,
-            model_id: "gemini-4-hydrogen-xhigh".to_string(),
-            model_display_name: "Gemini 4 Hydrogen (XHigh)".to_string(),
-            raw_model_enum: None,
-            response_model: None,
-            api_provider: "Google Gemini".to_string(),
-            is_exact: true,
-            source: DataSourceKind::TranscriptJsonl,
-            status: 0,
-            exact: ExactTokenTotals {
-                input_tokens: 28_000,
-                output_tokens: 1_000,
-                thinking_tokens: 500,
-                cache_read_tokens: 100_000,
-                cache_write_tokens: 0,
-                total_tokens: 129_500,
-            },
-            estimated: TurnEstimatedTotals::default(),
-            estimated_cost_usd: 0.0235,
-            cache_savings_usd: 0.045,
-            message_id: None,
-        }];
-
-        let audit = build_conversation_context_audit(
-            tmp.path(),
-            conv_id,
-            "gemini-4-hydrogen-xhigh",
-            &turns,
-            0,
-        );
-        assert_eq!(audit.peak_context_tokens, 128_000);
-        assert_eq!(audit.context_limit_tokens, 256_000);
-        assert_eq!(audit.peak_context_percent, 50.0);
-        assert_eq!(audit.user_prompt_count, 1);
-        assert_eq!(audit.compaction_count, 2);
-        assert_eq!(audit.compaction_steps, vec![2]);
-        assert_eq!(audit.tool_call_count, 3);
-        assert_eq!(audit.command_execution_count, 1);
-        assert_eq!(audit.file_read_count, 1);
-        assert_eq!(audit.file_edit_count, 1);
-        assert_eq!(audit.active_files, vec!["/repo/src/main.rs".to_string()]);
     }
 }

@@ -90,6 +90,7 @@ pub(crate) async fn switch_t3code(
     account_id: String,
     report_launch_failure: bool,
 ) -> Result<String, String> {
+    let _launch = t3code_provider_bindings::reserve_t3_launch("__default__").await?;
     let app_for_stop = app.clone();
     let id_for_stop = account_id.clone();
     let (account, extra_args) = tokio::task::spawn_blocking(move || -> Result<_, String> {
@@ -121,7 +122,7 @@ pub(crate) async fn switch_t3code(
     .await
     .map_err(|error| error.to_string())??;
 
-    t3code_provider_bindings::prepare_before_t3_launch(Some("__default__")).await;
+    t3code_provider_bindings::prepare_before_t3_launch(Some("__default__")).await?;
 
     let app_for_start = app.clone();
     tokio::task::spawn_blocking(move || -> Result<(), String> {
@@ -155,7 +156,8 @@ pub(crate) async fn switch_t3code(
 
 #[tauri::command]
 pub async fn t3code_launch_current() -> Result<(), String> {
-    t3code_provider_bindings::prepare_before_t3_launch(Some("__default__")).await;
+    let _launch = t3code_provider_bindings::reserve_t3_launch("__default__").await?;
+    t3code_provider_bindings::prepare_before_t3_launch(Some("__default__")).await?;
     tokio::task::spawn_blocking(|| {
         let settings = t3code_instance::load_default_settings()?;
         let args = process::parse_extra_args(&settings.extra_args);
@@ -205,6 +207,7 @@ pub async fn get_t3code_api_service_quota() -> Option<Vec<T3CodeQuotaWindowView>
 #[tauri::command]
 pub fn t3code_sync_provider_launch_paths(t3_instance_id: Option<String>) {
     t3code_provider_bindings::launch_paths::schedule_sync(t3_instance_id.as_deref());
+    t3code_provider_bindings::schedule_codex_proxy_sync();
 }
 
 #[tauri::command]
@@ -324,6 +327,14 @@ pub async fn remove_t3code_provider_instance(
 }
 
 #[tauri::command]
+pub async fn retry_t3code_provider_models(
+    t3_instance_id: Option<String>,
+    provider_instance_id: String,
+) -> Result<(), String> {
+    t3code_provider_bindings::retry_provider_models(t3_instance_id, provider_instance_id).await
+}
+
+#[tauri::command]
 pub async fn refresh_t3code_provider_account_quota(
     app: AppHandle,
     t3_instance_id: Option<String>,
@@ -366,4 +377,11 @@ pub async fn update_t3code_privacy_settings(
     patch: crate::modules::t3code_privacy::PrivacyPatch,
 ) -> Result<crate::modules::t3code_privacy::PrivacyState, String> {
     crate::modules::t3code_privacy::update(patch).await
+}
+
+#[tauri::command]
+pub async fn get_t3code_usage_summary(
+    query: crate::modules::t3code_usage::T3CodeUsageQuery,
+) -> Result<crate::modules::t3code_usage::T3CodeUsageResponse, String> {
+    crate::modules::t3code_usage::get_usage_summary(query).await
 }

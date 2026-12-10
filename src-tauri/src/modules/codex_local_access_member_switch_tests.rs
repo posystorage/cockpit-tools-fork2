@@ -49,6 +49,30 @@ fn collection() -> CodexLocalAccessCollection {
     })).unwrap()
 }
 
+#[test]
+fn retired_fork_price_book_migrates_once_and_preserves_custom_prices() {
+    let legacy = price_book_entry_to_model_pricing(
+        HISTORICAL_CODEX_MODEL_PRICE_BOOK
+            .iter()
+            .find(|entry| entry.model_id == "gpt-5.4")
+            .unwrap(),
+    );
+    let mut custom = legacy.clone();
+    custom.model_id = "custom-model".into();
+    custom.input_usd_per_million = 99.0;
+    let mut collection = collection();
+    collection.model_pricing_version = 50;
+    collection.model_pricing_book_version = 4;
+    collection.model_pricings = vec![legacy, custom];
+    sanitize_collection_structure(&mut collection).unwrap();
+    assert_eq!(collection.model_pricing_version, 51);
+    assert_eq!(collection.model_pricing_book_version, 0);
+    assert_eq!(collection.model_pricings.len(), 1);
+    assert_eq!(collection.model_pricings[0].model_id, "custom-model");
+    assert_eq!(collection.model_pricings[0].input_usd_per_million, 99.0);
+    assert!(!sanitize_collection_structure(&mut collection).unwrap());
+}
+
 fn switch(current: &CodexLocalAccessCollection, official: bool) -> CodexLocalAccessCollection {
     let projection = projection();
     switched_chatgpt_plan_collection(

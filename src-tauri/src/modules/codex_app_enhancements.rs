@@ -185,7 +185,7 @@ fn read_profile(profile: &Path, instance: &str, api_service: bool) -> Result<Pro
     if api_service {
         result.quota_compat = instance_quota_display_enabled(instance);
     }
-    if result.native_fast {
+    if result.native_fast || result.native_predictions {
         result.speed_assets = rspack_speed_assets::for_client();
     }
     Ok(result)
@@ -321,13 +321,26 @@ fn profile_or_api_fallback(profile: Option<Profile>, api_service: bool) -> Optio
     profile.or_else(|| api_service.then(Profile::default))
 }
 
-fn trusted_preload_source(profile: Option<&Profile>, api_service: bool, port: u16) -> Option<String> {
+fn trusted_preload_source(
+    profile: Option<&Profile>,
+    api_service: bool,
+    port: u16,
+) -> Option<browser_preload::Preload> {
     let owner = format!("preload-{port}");
     match profile {
-        Some(profile) if profile.native_fast || profile.native_predictions
-            || profile.quota_compat && !api_service => Some(fast::browser_preload_source(
-            profile.native_fast, profile.native_predictions, profile.quota_compat,
-            profile.api_key_auth_verified, api_service, false, &owner, profile.speed_assets.as_deref())),
+        Some(profile)
+            if profile.native_fast || profile.native_predictions
+                || profile.quota_compat && !api_service =>
+        {
+            Some(browser_preload::Preload {
+                predictions: profile.native_predictions,
+                script: fast::browser_preload_source(
+                    profile.native_fast, profile.native_predictions, profile.quota_compat,
+                    profile.api_key_auth_verified, api_service, false, &owner,
+                    profile.speed_assets.as_deref(),
+                ),
+            })
+        }
         _ => None,
     }
 }
@@ -736,7 +749,7 @@ mod tests {
         assert!(profile.active());
         assert!(profile.native_fast);
         assert!(!profile.quota_compat);
-        let script = trusted_preload_source(Some(&profile), false, 9333).unwrap();
+        let script = trusted_preload_source(Some(&profile), false, 9333).unwrap().script;
         assert!(script.contains("\"nativePredictions\":true"));
         assert!(script.contains("__cockpitNativePredictions"));
         let oauth = json!({"tokens":{"id_token":"synthetic-id", "access_token":"synthetic-access"}});
@@ -817,7 +830,7 @@ mod tests {
         assert!(trusted_preload_source(None, false, 9333).is_none());
         assert!(trusted_preload_source(Some(&Profile::default()), false, 9333).is_none());
         let verified = Profile { native_fast:true, api_key_auth_verified:true, quota_compat:false, ..Profile::default() };
-        let script = trusted_preload_source(Some(&verified), true, 9333).unwrap();
+        let script = trusted_preload_source(Some(&verified), true, 9333).unwrap().script;
         assert!(script.contains("\"nativeFast\":true"));
         assert!(script.contains("\"apiKeyAuthVerified\":true"));
         assert!(script.contains("\"quotaCompat\":false"));

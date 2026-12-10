@@ -100,7 +100,7 @@ test('Cursor shows its three included quotas and the separate On-Demand quota', 
   await i18n.init({ lng: 'en', resources: { en: { translation: enResources } } });
   const html = renderToStaticMarkup(createElement(I18nextProvider, { i18n }, createElement(FloatingCardWindow)));
   assert.equal((html.match(/class="floating-card-quota-row"/g) ?? []).length, 4);
-  const quotaValues = Array.from(html.matchAll(/class="floating-card-quota-label">([^<]*)<\/span><span class="floating-card-quota-value[^"]*">([^<]*)<\/span>/g),
+  const quotaValues = Array.from(html.matchAll(/class="floating-card-quota-label"[^>]*>([^<]*)<\/span><span class="floating-card-quota-value[^"]*">([^<]*)<\/span>/g),
     ([, label, value]) => [label, value]);
   assert.deepEqual(quotaValues, [
     ['Usage', '20% used'],

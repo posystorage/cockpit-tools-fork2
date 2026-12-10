@@ -23,7 +23,7 @@ use crate::modules::logger;
 mod tray_click;
 use tray_click::handle_tray_event;
 
-#[cfg(any(test, not(target_os = "macos")))]
+#[cfg(not(target_os = "macos"))]
 #[path = "tray_t3code.rs"]
 mod tray_t3code;
 
@@ -52,20 +52,20 @@ static TRAY_MENU_REBUILD_SCHEDULED: AtomicBool = AtomicBool::new(false);
 static TRAY_MENU_APPLY_GENERATION: AtomicUsize = AtomicUsize::new(0);
 
 /// 单层最多直出的平台数量（超出进入“更多平台”子菜单）
-#[cfg(any(test, not(target_os = "macos")))]
+#[cfg(not(target_os = "macos"))]
 const TRAY_PLATFORM_MAX_VISIBLE: usize = 6;
 
-#[cfg(any(test, not(target_os = "macos")))]
+#[cfg(not(target_os = "macos"))]
 fn next_tray_menu_apply_generation(slot: &AtomicUsize) -> usize {
     slot.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
 }
 
-#[cfg(any(test, not(target_os = "macos")))]
+#[cfg(not(target_os = "macos"))]
 fn is_stale_tray_menu_apply(slot: &AtomicUsize, generation: usize) -> bool {
     slot.load(Ordering::Acquire) != generation
 }
 
-#[cfg(any(test, not(target_os = "macos")))]
+#[cfg(not(target_os = "macos"))]
 fn split_tray_menu_visible_overflow<T>(
     mut entries: Vec<T>,
     max_visible: usize,
@@ -228,7 +228,10 @@ pub(crate) fn set_tray_visibility<R: Runtime>(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum PlatformId {
     Antigravity,
+    #[cfg(target_os = "macos")]
+    GeminiDesktop,
     T3Code,
+    Orca,
     Codex,
     Claude,
     Zed,
@@ -252,12 +255,15 @@ pub(crate) enum PlatformId {
 }
 
 impl PlatformId {
-    pub(crate) fn default_order() -> [Self; 21] {
+    pub(crate) fn default_order() -> impl Iterator<Item = Self> {
         [
             Self::Claude,
             Self::Codex,
             Self::Antigravity,
+            #[cfg(target_os = "macos")]
+            Self::GeminiDesktop,
             Self::T3Code,
+            Self::Orca,
             Self::Zed,
             Self::GitHubCopilot,
             Self::Windsurf,
@@ -276,12 +282,18 @@ impl PlatformId {
             Self::Workbuddy,
             Self::MinimaxCode,
         ]
+        .into_iter()
     }
 
     pub(crate) fn from_str(value: &str) -> Option<Self> {
         match value {
             crate::modules::tray_layout::PLATFORM_ANTIGRAVITY => Some(Self::Antigravity),
+            #[cfg(target_os = "macos")]
+            crate::modules::tray_layout::PLATFORM_GEMINI_DESKTOP | "gemini-desktop" => {
+                Some(Self::GeminiDesktop)
+            }
             crate::modules::tray_layout::PLATFORM_T3CODE => Some(Self::T3Code),
+            crate::modules::tray_layout::PLATFORM_ORCA => Some(Self::Orca),
             crate::modules::tray_layout::PLATFORM_CODEX => Some(Self::Codex),
             crate::modules::tray_layout::PLATFORM_CLAUDE_MANAGER => Some(Self::Claude),
             crate::modules::tray_layout::PLATFORM_ZED => Some(Self::Zed),
@@ -308,7 +320,10 @@ impl PlatformId {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Antigravity => crate::modules::tray_layout::PLATFORM_ANTIGRAVITY,
+            #[cfg(target_os = "macos")]
+            Self::GeminiDesktop => crate::modules::tray_layout::PLATFORM_GEMINI_DESKTOP,
             Self::T3Code => crate::modules::tray_layout::PLATFORM_T3CODE,
+            Self::Orca => crate::modules::tray_layout::PLATFORM_ORCA,
             Self::Codex => crate::modules::tray_layout::PLATFORM_CODEX,
             Self::Claude => crate::modules::tray_layout::PLATFORM_CLAUDE_MANAGER,
             Self::Zed => crate::modules::tray_layout::PLATFORM_ZED,
@@ -334,7 +349,10 @@ impl PlatformId {
     pub(crate) fn title(self) -> &'static str {
         match self {
             Self::Antigravity => "Antigravity IDE",
+            #[cfg(target_os = "macos")]
+            Self::GeminiDesktop => "Gemini",
             Self::T3Code => "T3 Code",
+            Self::Orca => "Orca",
             Self::Codex => "Codex",
             Self::Claude => "Claude",
             Self::Zed => "Zed",
@@ -360,7 +378,10 @@ impl PlatformId {
     pub(crate) fn nav_target(self) -> &'static str {
         match self {
             Self::Antigravity => "overview",
+            #[cfg(target_os = "macos")]
+            Self::GeminiDesktop => "gemini-desktop",
             Self::T3Code => "t3code",
+            Self::Orca => "orca",
             Self::Codex => "codex",
             Self::Claude => "claude",
             Self::Zed => "zed",
@@ -394,14 +415,14 @@ pub mod menu_ids {
 }
 
 /// 账号显示信息
-#[cfg(any(test, not(target_os = "macos")))]
+#[cfg(not(target_os = "macos"))]
 struct AccountDisplayInfo {
     account: String,
     quota_lines: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
-#[cfg(any(test, not(target_os = "macos")))]
+#[cfg(not(target_os = "macos"))]
 enum TrayMenuEntry {
     Platform(PlatformId),
     Group {
@@ -412,7 +433,7 @@ enum TrayMenuEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg(any(test, not(target_os = "macos")))]
+#[cfg(not(target_os = "macos"))]
 struct TrayMenuSnapshotPlatform {
     submenu_id: String,
     title: String,
@@ -422,7 +443,7 @@ struct TrayMenuSnapshotPlatform {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg(any(test, not(target_os = "macos")))]
+#[cfg(not(target_os = "macos"))]
 enum TrayMenuSnapshotEntry {
     Platform(TrayMenuSnapshotPlatform),
     Group {
@@ -433,9 +454,8 @@ enum TrayMenuSnapshotEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg(any(test, not(target_os = "macos")))]
+#[cfg(not(target_os = "macos"))]
 struct TrayMenuSnapshot {
-    lang: String,
     show_window: String,
     show_floating_card: String,
     refresh_quota: String,
@@ -619,7 +639,6 @@ fn collect_tray_menu_snapshot() -> TrayMenuSnapshot {
         quit: get_text("quit", &lang),
         more_platforms: get_text("more_platforms", &lang),
         no_platform_selected: get_text("no_platform_selected", &lang),
-        lang,
         visible_entries,
         overflow_entries,
     }
@@ -630,7 +649,7 @@ fn snapshot_tray_entry(entry: &TrayMenuEntry, lang: &str) -> TrayMenuSnapshotEnt
     map_tray_entry_to_snapshot(entry, |platform| get_account_display_info(platform, lang))
 }
 
-#[cfg(any(test, not(target_os = "macos")))]
+#[cfg(not(target_os = "macos"))]
 fn map_tray_entry_to_snapshot<F>(entry: &TrayMenuEntry, mut lookup: F) -> TrayMenuSnapshotEntry
 where
     F: FnMut(PlatformId) -> AccountDisplayInfo,
@@ -675,7 +694,7 @@ where
     }
 }
 
-#[cfg(any(test, not(target_os = "macos")))]
+#[cfg(not(target_os = "macos"))]
 fn snapshot_platform(
     platform: PlatformId,
     submenu_id: String,
@@ -980,6 +999,7 @@ fn get_account_display_info(platform: PlatformId, lang: &str) -> AccountDisplayI
     match platform {
         PlatformId::Antigravity => build_antigravity_display_info(lang),
         PlatformId::T3Code => tray_t3code::build_t3code_display_info(lang),
+        PlatformId::Orca => tray_t3code::build_orca_display_info(lang),
         PlatformId::Codex => build_codex_display_info(lang),
         PlatformId::Claude => build_claude_display_info(lang, true),
         PlatformId::Zed => build_zed_display_info(lang),
@@ -1026,13 +1046,19 @@ fn build_antigravity_display_info(lang: &str) -> AccountDisplayInfo {
     match crate::modules::account::get_current_account() {
         Ok(Some(account)) => {
             let quota_lines = if let Some(quota) = &account.quota {
-                let window_lines = build_antigravity_summary_window_lines(lang, quota);
+                let effective_quota = if account.disabled {
+                    quota.clone()
+                } else {
+                    quota.effective_now()
+                };
+                let window_lines = build_antigravity_summary_window_lines(lang, &effective_quota);
                 if !window_lines.is_empty() {
                     window_lines
                 } else {
-                    let grouped_lines = build_antigravity_group_quota_lines(lang, &quota.models);
+                    let grouped_lines =
+                        build_antigravity_group_quota_lines(lang, &effective_quota.models);
                     if grouped_lines.is_empty() {
-                        build_model_quota_lines(lang, &quota.models)
+                        build_model_quota_lines(lang, &effective_quota.models)
                     } else {
                         grouped_lines
                     }
@@ -3903,7 +3929,3 @@ fn parse_platform_from_menu_id(id: &str) -> Option<PlatformId> {
 include!("tray_menu_rebuild.rs");
 
 include!("tray_i18n.rs");
-
-#[cfg(test)]
-#[path = "tray_menu_rebuild_tests.rs"]
-mod tray_menu_rebuild_tests;

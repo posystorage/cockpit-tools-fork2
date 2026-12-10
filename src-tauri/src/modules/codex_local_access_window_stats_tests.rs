@@ -29,6 +29,45 @@ fn query(account: &str, window: &str, start: i64, end: i64) -> CodexLocalAccessA
 }
 
 #[test]
+fn window_history_alias_requires_official_id_and_matching_email() {
+    let conn = database();
+    for (local, official, email, tokens) in [
+        ("old-a", "team", "A@example.invalid", 11),
+        ("old-b", "team", "b@example.invalid", 22),
+        ("team", "", "a@example.invalid", 33),
+    ] {
+        conn.execute(
+            "INSERT INTO request_logs (account_id, timestamp, official_account_id, email,
+              input_tokens, output_tokens, total_tokens, cached_tokens, estimated_cost_usd)
+             VALUES (?1, 1700000000000, ?2, ?3, ?4, 0, ?4, 0, 0)",
+            params![local, official, email, tokens],
+        )
+        .unwrap();
+    }
+    let queries = [
+        ("new-a", "team", "a@example.invalid"),
+        ("new-b", "team", "b@example.invalid"),
+        ("no-email", "team", ""),
+        ("wrong-id", "other-team", "a@example.invalid"),
+        ("old-a", "", "changed@example.invalid"),
+    ]
+    .into_iter()
+    .map(|(local, official, email)| {
+        let mut query = query(local, "primary", 1_699_999_999, 1_700_000_001);
+        query.official_account_id = official.into();
+        query.account_email = email.into();
+        query
+    })
+    .collect();
+    let rows = query_local_access_account_window_stats_from_conn(&conn, queries).unwrap();
+    let totals: Vec<_> = rows
+        .iter()
+        .map(|row| (row.input_tokens, row.request_count))
+        .collect();
+    assert_eq!(totals, [(44, 2), (22, 1), (0, 0), (0, 0), (11, 1)]);
+}
+
+#[test]
 fn window_queries_use_account_time_index_and_preserve_exact_counters() {
     let conn = database();
     let exact = 9_007_199_254_740_993i64;

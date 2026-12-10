@@ -6,9 +6,12 @@ pub mod codex_local_access;
 pub mod cursor;
 pub mod github_copilot;
 pub mod grok;
+#[cfg(target_os = "macos")]
+pub mod gemini_desktop;
 pub mod instance;
 pub mod kiro;
 pub mod minimax_code;
+pub mod orca;
 pub mod qoder;
 pub mod quota;
 pub mod ssh_server;

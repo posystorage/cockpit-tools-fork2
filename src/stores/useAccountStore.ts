@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { persist, createJSONStorage } from 'zustand/middleware';
 import { Account, AccountNoteUpdate, QuotaData, RefreshStats, TokenData } from '../types/account';
 import * as accountService from '../services/accountService';
+import { getAntigravityQuotaRefreshError } from '../utils/account';
 import { emitAccountsChanged, emitCurrentAccountChanged } from '../utils/accountSyncEvents';
 import { replaceLegacyAccountDisplayCache } from '../utils/providerAccountDisplayCache';
 import {
@@ -112,8 +113,10 @@ function toPersistedQuotaSnapshot(quota?: QuotaData): QuotaData | undefined {
 }
 
 function toPersistedAccountSnapshot(account: Account): Account {
+  // Caches written by older builds may still hold a legacy exit URL with credentials.
+  const { egress_proxy_url: _legacyExit, ...safe } = account as Account & { egress_proxy_url?: unknown };
   return {
-    ...account,
+    ...safe,
     two_factor_secret: undefined,
     account_password: undefined,
     phone_number: undefined,
@@ -185,13 +188,12 @@ interface AccountState {
     setCurrentAccount: (accountId: string, runtimeTarget?: AntigravityRuntimeTarget) => Promise<void>;
     refreshQuota: (accountId: string, runtimeTarget?: AntigravityRuntimeTarget) => Promise<void>;
     refreshAllQuotas: (trigger?: 'auto' | 'manual') => Promise<RefreshStats>;
-    startOAuthLogin: (update?: AccountNoteUpdate) => Promise<Account>;
     reorderAccounts: (accountIds: string[]) => Promise<void>;
     switchAccount: (accountId: string, runtimeTarget?: AntigravityRuntimeTarget, launch?: boolean, inlinePathRecovery?: boolean) => Promise<Account>;
+    switchAccountFromDialog: (accountId: string, runtimeTarget: AntigravityRuntimeTarget, launch: boolean) => Promise<accountService.AntigravitySwitchReport>;
     syncCurrentFromClient: () => Promise<void>;
     updateAccountTags: (accountId: string, tags: string[]) => Promise<Account>;
     updateAccountNotes: (accountId: string, update: string | AccountNoteUpdate) => Promise<Account>;
-    updateAccountEgressProxy: (accountId: string, egressProxyUrl: string | null) => Promise<Account>;
 }
 
 export const useAccountStore = create<AccountState>()(
@@ -437,9 +439,9 @@ export const useAccountStore = create<AccountState>()(
                 };
             });
 
-            // 如果后端返回了配额错误信息，需要抛出异常让 UI 捕获并显示为失败（红叉）
-            if (updatedAccount.quota_error) {
-                throw new Error(updatedAccount.quota_error.message);
+            const refreshError = getAntigravityQuotaRefreshError(updatedAccount);
+            if (refreshError) {
+                throw new Error(refreshError.message);
             }
             if (updatedAccount.quota?.is_forbidden) {
                 throw new Error("403 Forbidden");
@@ -470,16 +472,6 @@ export const useAccountStore = create<AccountState>()(
         return stats;
     },
 
-    startOAuthLogin: async (update?: AccountNoteUpdate) => {
-        const account = await accountService.startOAuthLogin(update);
-        await get().fetchAccounts();
-        await emitAccountsChanged({
-            platformId: 'antigravity',
-            reason: 'oauth',
-        });
-        return account;
-    },
-
     reorderAccounts: async (accountIds: string[]) => {
         await accountService.reorderAccounts(accountIds);
         await get().fetchAccounts();
@@ -487,38 +479,15 @@ export const useAccountStore = create<AccountState>()(
 
     switchAccount: async (accountId, runtimeTarget, launch, inlinePathRecovery) => {
         const target = resolveRuntimeTarget(runtimeTarget);
-        const previousCurrentAccountId = get().currentAccountsByTarget[target]?.id ?? null;
-        try {
-            const account = await accountService.switchAccount(accountId, target, launch, inlinePathRecovery);
-            set((state) => ({
-                currentAccount: account,
-                currentAccountsByTarget: updateCurrentAccountsByTarget(
-                    state.currentAccountsByTarget,
-                    target,
-                    account,
-                ),
-            }));
-            await get().fetchAccounts();
-            await emitCurrentAccountChanged({
-                platformId: target,
-                accountId: account.id,
-                reason: 'switch',
-            });
-            return account;
-        } catch (error) {
-            await get().fetchAccounts();
-            await get().fetchCurrentAccount(target);
-            const nextCurrentAccountId = get().currentAccountsByTarget[target]?.id ?? null;
-            if (previousCurrentAccountId !== nextCurrentAccountId) {
-                await emitCurrentAccountChanged({
-                    platformId: target,
-                    accountId: nextCurrentAccountId,
-                    reason: 'switch',
-                });
-            }
-            throw error;
-        }
+        const { account } = await applyAccountSwitch(target, async () => ({
+            account: await accountService.switchAccount(accountId, target, launch, inlinePathRecovery),
+        }));
+        return account;
     },
+
+    switchAccountFromDialog: (accountId, target, launch) => applyAccountSwitch(
+        target, () => accountService.switchAntigravityAccountFromDialog(accountId, target, launch),
+    ),
 
     syncCurrentFromClient: async () => {
         const target = DEFAULT_ANTIGRAVITY_RUNTIME_TARGET;
@@ -573,26 +542,6 @@ export const useAccountStore = create<AccountState>()(
         await emitAccountsChanged({ platformId: 'antigravity', accountId: account.id, reason: 'note' });
         return account;
     },
-
-    updateAccountEgressProxy: async (accountId: string, egressProxyUrl: string | null) => {
-        const account = await accountService.updateAntigravityAccountEgressProxy(accountId, egressProxyUrl);
-        set((state) => ({
-            accounts: state.accounts.map((item) => item.id === account.id ? account : item),
-            currentAccount: state.currentAccount?.id === account.id ? account : state.currentAccount,
-            currentAccountsByTarget: {
-                antigravity:
-                    state.currentAccountsByTarget.antigravity?.id === account.id
-                        ? account
-                        : state.currentAccountsByTarget.antigravity,
-                antigravity_ide:
-                    state.currentAccountsByTarget.antigravity_ide?.id === account.id
-                        ? account
-                        : state.currentAccountsByTarget.antigravity_ide,
-            },
-        }));
-        await emitAccountsChanged({ platformId: 'antigravity', accountId: account.id, reason: 'egress_proxy' });
-        return account;
-    },
   }),
   {
     name: ACCOUNTS_STORE_KEY,
@@ -639,6 +588,33 @@ export const useAccountStore = create<AccountState>()(
 ));
 
 const currentTargets = ['antigravity', 'antigravity_ide'] as const;
+
+async function applyAccountSwitch<T extends { account: Account }>(
+    target: AntigravityRuntimeTarget,
+    run: () => Promise<T>,
+): Promise<T> {
+    const store = useAccountStore.getState();
+    const previous = store.currentAccountsByTarget[target]?.id ?? null;
+    try {
+        const result = await run();
+        const { account } = result;
+        useAccountStore.setState((state) => ({
+            currentAccount: account,
+            currentAccountsByTarget: updateCurrentAccountsByTarget(state.currentAccountsByTarget, target, account),
+        }));
+        await store.fetchAccounts();
+        await emitCurrentAccountChanged({ platformId: target, accountId: account.id, reason: 'switch' });
+        return result;
+    } catch (error) {
+        await store.fetchAccounts();
+        await store.fetchCurrentAccount(target);
+        const next = useAccountStore.getState().currentAccountsByTarget[target]?.id ?? null;
+        if (previous !== next) {
+            await emitCurrentAccountChanged({ platformId: target, accountId: next, reason: 'switch' });
+        }
+        throw error;
+    }
+}
 
 export async function refreshAfterAntigravityDeletion() {
   const store = useAccountStore.getState();

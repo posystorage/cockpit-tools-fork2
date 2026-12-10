@@ -1,3 +1,5 @@
+import { AccountOverviewToolbar } from '../AccountOverviewToolbar';
+import { ResponsiveDisclosure } from '../ResponsiveDisclosure';
 import { T3codeCommonSettings } from './T3codeCommonSettings';
 import { useMemo, useState, type ReactNode } from 'react';
 import { CheckCircle2, Eye, EyeOff, Play, Plus, RefreshCw, RotateCw, Search } from 'lucide-react';
@@ -7,6 +9,7 @@ import { SingleSelectDropdown, type SingleSelectOption } from '../SingleSelectDr
 import { useDurableUiSetting } from '../../hooks/useDurableUiSetting';
 import type { T3CodeDriverKind, T3CodeProviderInstanceView, T3CodeProviderWorkspaceView } from '../../types/t3code';
 import { T3CODE_PLATFORM_ORDER_STORAGE_KEY } from '../../utils/durableUiSettings';
+import { formatAgyCliDiagnostic } from '../../utils/account';
 import { renderPlatformIcon } from '../../utils/platformMeta';
 import { getOrderedT3codePlatforms } from './t3codePlatformRegistry';
 import { T3codeQuotaSection } from './t3codePresentation';
@@ -34,6 +37,7 @@ interface T3codeOverviewSectionProps {
   onSwitch: (instance: T3CodeProviderInstanceView) => void;
   onRemove: (instance: T3CodeProviderInstanceView) => void;
   onConfigureRuntime: (instance: T3CodeProviderInstanceView) => void;
+  onRetryModels: (instance: T3CodeProviderInstanceView) => void;
   onRefreshAll: () => void;
   onStartOrRestart: () => void;
 }
@@ -42,7 +46,7 @@ export function T3codeOverviewSection({
   workspace, instanceOptions, targetId, onSelectTarget,
   providers, t3Running, injectionConnected, loading, busyInstanceId,
   refreshingAll, restarting, gatewayName, privacyModeEnabled, onTogglePrivacyMode,
-  maskAccountText, renderPlanBadge, onAdd, onSetDefault, onSwitch, onRemove, onConfigureRuntime, onRefreshAll, onStartOrRestart,
+  maskAccountText, renderPlanBadge, onAdd, onSetDefault, onSwitch, onRemove, onConfigureRuntime, onRetryModels, onRefreshAll, onStartOrRestart,
 }: T3codeOverviewSectionProps) {
   const { t } = useTranslation();
   const [search, setSearch] = useState('');
@@ -70,6 +74,7 @@ export function T3codeOverviewSection({
           secondary,
           email,
           displayName,
+          account,
           isDefault: instance.instanceId === spec.driver,
         }];
       });
@@ -90,7 +95,7 @@ export function T3codeOverviewSection({
 
   return (
     <>
-      <div className="toolbar t3code-overview-toolbar">
+      <AccountOverviewToolbar className="t3code-overview-toolbar">
         <div className="toolbar-left">
           {instanceOptions?.length > 1 && (
             <SingleSelectDropdown
@@ -135,15 +140,16 @@ export function T3codeOverviewSection({
             disabled={loading || refreshingAll || busy} title={refreshLabel} aria-label={refreshLabel} onClick={onRefreshAll}>
             <RefreshCw size={14} className={refreshingAll ? 'loading-spinner' : undefined} />
           </button>
-          <button type="button" className="btn btn-secondary icon-only t3code-toolbar-icon-btn"
-            onClick={onTogglePrivacyMode} title={privacyLabel} aria-label={privacyLabel}>
-            {privacyModeEnabled ? <EyeOff size={14} /> : <Eye size={14} />}
-          </button>
-          <QuickSettingsPopover type="t3code" />
+          <T3codeCommonSettings />
+          <ResponsiveDisclosure>
+            <button type="button" className="btn btn-secondary icon-only t3code-toolbar-icon-btn"
+              onClick={onTogglePrivacyMode} title={privacyLabel} aria-label={privacyLabel}>
+              {privacyModeEnabled ? <EyeOff size={14} /> : <Eye size={14} />}
+            </button>
+            <QuickSettingsPopover type="t3code" />
+          </ResponsiveDisclosure>
         </div>
-      </div>
-
-      <T3codeCommonSettings />
+      </AccountOverviewToolbar>
 
       {loading && !workspace && (
         <div className="loading-container" role="status">
@@ -185,7 +191,17 @@ export function T3codeOverviewSection({
               {rows.length === 0 && (
                 <p className="t3code-overview-empty">{t('t3code.overview.noLinkedAccounts')}</p>
               )}
-              {rows.map(({ instance, status, primary, secondary, isDefault }) => {
+              {rows.map(({ instance, runtime, status, primary, secondary, account, isDefault }) => {
+                const authExpired = account?.authExpired === true;
+                const statusTone = authExpired ? 'warning' : status.tone;
+                const statusText = authExpired ? t('common.shared.quota.authExpired') : status.text;
+                const statusTitle = [
+                  authExpired ? t('common.shared.quota.authExpiredHint') : status.title || statusText,
+                  instance.agyCli && formatAgyCliDiagnostic({
+                    ...instance.agyCli,
+                    version: runtime?.version ?? instance.agyCli.version,
+                  }, t, true),
+                ].filter(Boolean).join('\n');
                 const pending = busyInstanceId === instance.instanceId;
                 const setDefaultLabel = t('t3code.overview.setDefaultAccount');
                 const removeLabel = t('t3code.overview.removeAccount');
@@ -210,15 +226,22 @@ export function T3codeOverviewSection({
                       windows={instance.windows}
                       quotaSummaryGroups={instance.quotaSummaryGroups}
                       providerQuota={instance.providerQuota}
+                      cached={authExpired}
                       allowQuotaOverflow={instance.boundIsApiService}
                       compact
                       emptyLabel={t('t3code.quotaQuery.empty')}
                     />
                     <div className="t3code-overview-runtime">
-                      <span className={`t3code-overview-entry-status t3code-status-pill is-${status.tone}`} title={status.title || status.text}>
-                        {status.tone === 'ready' && <CheckCircle2 size={13} aria-hidden="true" />}
-                        <span>{status.text}</span>
+                      <span className={`t3code-overview-entry-status t3code-status-pill is-${statusTone}`} title={statusTitle}>
+                        {statusTone === 'ready' && <CheckCircle2 size={13} aria-hidden="true" />}
+                        <span>{statusText}</span>
                       </span>
+                      {status.canRetryModels && !authExpired && (
+                        <button type="button" className="btn btn-secondary btn-sm t3code-overview-action"
+                          disabled={busy} title={statusTitle} onClick={() => onRetryModels(instance)}>
+                          {t('common.retry')}
+                        </button>
+                      )}
                       {status.pathTarget && (
                         <button type="button" className="btn btn-secondary btn-sm t3code-overview-action"
                           disabled={busy} onClick={() => onConfigureRuntime(instance)}>

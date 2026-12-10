@@ -364,17 +364,25 @@ test('a restrictive script policy skips patch assets and leaves the native load 
     "default-src 'none'; script-src 'self'; img-src 'self' blob:",
     "script-src 'self' blob:; script-src-elem 'self'",
   ]) {
-    const h = setup({ nativePredictions: true }, { policy });
+    const h = setup({ nativePredictions: false }, { policy });
     const verified = await h.root.__cockpitServiceRspack.verifyRequestedDocument();
     assert.equal(verified.ok, false);
     assert.equal(verified.reason, 'blob-scripts-blocked-by-csp');
     h.preload();
     assert.equal(h.root.__cockpitStartupPreload.reason, 'blob-scripts-blocked-by-csp');
     assert.equal(h.root.__cockpitStartupPreload.speed.ok, false);
-    assert.equal(h.root.__cockpitStartupPreload.predictions.ok, false);
     assert.equal(h.root.imports, undefined);
     assert.deepEqual(h.requestedUrls, ['app://-/index.html']);
   }
+});
+
+test('same-origin predictions leave the native load in place without a preload publisher', async () => {
+  const h = setup({ nativePredictions: true }, { policy: "script-src 'self'" });
+  const verified = await h.root.__cockpitServiceRspack.verifyRequestedDocument();
+  assert.deepEqual([verified.ok, verified.reason], [false, 'prediction-preload-required']);
+  h.preload();
+  assert.equal(h.root.__cockpitStartupPreload.predictions.reason, 'prediction-preload-required');
+  assert.equal(h.root.imports, undefined);
 });
 
 test('the earlier Rspack build with the same host still enables native speed', async () => {

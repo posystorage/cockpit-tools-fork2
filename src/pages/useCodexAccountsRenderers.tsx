@@ -1,3 +1,4 @@
+import { ResponsiveDisclosure } from '../components/ResponsiveDisclosure';
 import { CodexWorkbuddyCredits } from '../components/codex/CodexWorkbuddyCredits';
 import { codexWorkbuddySourceId, resolveCodexWorkbuddySource } from '../utils/codexWorkbuddyCredits';
 import { useCodexWorkbuddyCredits } from '../hooks/useCodexWorkbuddyCredits';
@@ -22,7 +23,6 @@ import { isVerboseCodexQuotaErrorMessage, summarizeCodexQuotaErrorMessage } from
 import { getCodexAccountRefreshFeedback, type CodexAccountRefreshMessage } from "../utils/codexQuotaRefreshFeedback";
 import { CodexQuotaMiniRows } from "../components/codex/CodexQuotaMiniRows";
 import { CodexAccountProxyButton } from "../components/codex/CodexAccountProxyButton";
-import { CodexAccountOfficialBadge } from "../components/codex/CodexOfficialBadge";
 import { CodexServiceEmptyMembers } from "../components/codex/CodexServiceEmptyMembers";
 import { chatGptPlanSourceMemberIds } from "../utils/chatgptPlanOverview";
 import { apiServiceProxyAccount } from "../services/codexProxyTargetService";
@@ -419,7 +419,7 @@ export function useCodexAccountsRenderers(context: Pick<ReturnType<typeof useCod
       ? apiKeyUsageMap[account.id]?.loading === true
       : refreshing === account.id);
 
-  const wakeupResults = useCodexAccountWakeupResults(activeTab === "overview");
+  const wakeupResults = useCodexAccountWakeupResults(activeTab === "overview" && overviewLayoutMode === "list");
   const renderWakeupResult = (accountId: string) => {
     const result = wakeupResults.get(accountId);
     if (!result) return null;
@@ -446,6 +446,7 @@ export function useCodexAccountsRenderers(context: Pick<ReturnType<typeof useCod
       writeCodexCustomSortActive(true);
     },
   });
+
   const renderCompactRows = (
       items: typeof filteredAccounts,
       groupKey?: string,
@@ -513,9 +514,7 @@ export function useCodexAccountsRenderers(context: Pick<ReturnType<typeof useCod
               )}
               <CodexDeviceRestrictionBadge accountId={account.id} />
             </div>
-            <CodexAccountOfficialBadge account={account} grants={planOverview.accounts} memberIds={localAccessAccountIdSet} />
             <AccountLastUsed accountId={account.id} lastSwitchedAt={account.last_switched_at} createdAt={account.created_at} formatDate={formatDate} />
-            {renderWakeupResult(account.id)}
             <div className="codex-compact-quotas">
               {codexWorkbuddySourceId(account) ? renderWorkbuddyCredits(account, true) : isApiKeyAccount ? (
                 (!hideRelayQuota || apiKeyUsageMap[account.id]?.summary?.cockpit || shouldShowCodexApiKeyUsagePanel(account, hideRelayQuota)) &&
@@ -851,7 +850,6 @@ export function useCodexAccountsRenderers(context: Pick<ReturnType<typeof useCod
                       <Link2 size={11} />
                     )}
                     {t("codex.localAccess.removeAction", "移除 API 服务")}
-                    <CodexAccountOfficialBadge account={account} grants={planOverview.accounts} memberIds={localAccessAccountIdSet} />
                   </button>
                 )}
                 {!isInLocalAccess && canAddToLocalAccess && (
@@ -864,7 +862,6 @@ export function useCodexAccountsRenderers(context: Pick<ReturnType<typeof useCod
                   >
                     <Link2 size={11} />
                     {t("codex.localAccess.entryAction", "添加至 API 服务")}
-                    <CodexAccountOfficialBadge account={account} grants={planOverview.accounts} memberIds={localAccessAccountIdSet} />
                   </button>
                 )}
                 {!isApiKeyAccount && renderAccountNoteButton(account)}
@@ -951,6 +948,10 @@ export function useCodexAccountsRenderers(context: Pick<ReturnType<typeof useCod
                       hasQuotaError &&
                       renderQuotaErrorInline({
                         accountName: presentation.displayName,
+                        accountContext: {
+                          id: account.id,
+                          timestamp: isRefreshTokenNotice ? account.token_updated_at : account.quota_error?.timestamp,
+                        },
                         displayText: accountIssueDisplayText,
                         rawMessage: accountIssueMeta.rawMessage,
                         isVerbose: accountIssueMeta.isVerbose,
@@ -1033,7 +1034,6 @@ export function useCodexAccountsRenderers(context: Pick<ReturnType<typeof useCod
             <div className="codex-card-bottom">
               <CodexAccountProxyCard account={account} placement="detailed" />
               <AccountLastUsed accountId={account.id} lastSwitchedAt={account.last_switched_at} createdAt={account.created_at} formatDate={formatDate} />
-              {renderWakeupResult(account.id)}
               <CodexSpeedControl scope="account" account={account} disabled={!!switching}
                 onError={(text) => setMessage(text ? { text, tone: "error" } : null)} />
               {renderAccountRefreshFeedback(account.id)}
@@ -2293,10 +2293,8 @@ export function useCodexAccountsRenderers(context: Pick<ReturnType<typeof useCod
                           <Link2 size={11} />
                         )}
                         {t("codex.localAccess.removeAction", "移除 API 服务")}
-                    <CodexAccountOfficialBadge account={account} grants={planOverview.accounts} memberIds={localAccessAccountIdSet} />
                       </button>
                     )}
-                    {!isInLocalAccess && <CodexAccountOfficialBadge account={account} grants={planOverview.accounts} memberIds={localAccessAccountIdSet} />}
                     {!isApiKeyAccount && renderAccountNoteButton(account)}
                     {resetCreditControls}
                     <CodexAccountProxyButton account={account} />
@@ -2453,6 +2451,10 @@ export function useCodexAccountsRenderers(context: Pick<ReturnType<typeof useCod
                     hasQuotaError &&
                     renderQuotaErrorInline({
                       accountName: presentation.displayName,
+                      accountContext: {
+                        id: account.id,
+                        timestamp: isRefreshTokenNotice ? account.token_updated_at : account.quota_error?.timestamp,
+                      },
                       displayText: accountIssueDisplayText,
                       rawMessage: accountIssueMeta.rawMessage,
                       isVerbose: accountIssueMeta.isVerbose,
@@ -2507,45 +2509,6 @@ export function useCodexAccountsRenderers(context: Pick<ReturnType<typeof useCod
                     <Terminal size={14} />
                   )}
                 </button>
-                {renderAddLocalAccessAccountButton(account, "action-btn")}
-                {isNewApiAccount && (
-                  <button
-                    className="action-btn"
-                    onClick={() => setCockpitApiPanelAccountId(account.id)}
-                    title={t("codex.cockpitApi.servicePanel", "服务面板")}
-                  >
-                    <Database size={14} />
-                  </button>
-                )}
-                <button
-                  className="action-btn"
-                  onClick={() => openTagModal(account.id)}
-                  title={t("accounts.editTags", "编辑标签")}
-                >
-                  <Tag size={14} />
-                </button>
-                {!isApiKeyAccount && !isNewApiAccount && (
-                  <button
-                    className={`action-btn ${hasCodexAccountNoteDetails(account) ? "active" : ""}`}
-                    onClick={() => openAccountNoteModal(account)}
-                    title={
-                      getCodexAccountNoteTitle(account, "") ||
-                      t("codex.accountNote.emptyTitle", "填写账号备注")
-                    }
-                    aria-label={t("codex.accountNote.title", "账号备注")}
-                  >
-                    <FileText size={14} />
-                  </button>
-                )}
-                {isApiKeyAccount && !isNewApiAccount && (
-                  <button
-                    className="action-btn"
-                    onClick={() => openApiKeyCredentialsModal(account)}
-                    title={t("instances.actions.edit", "编辑")}
-                  >
-                    <Pencil size={14} />
-                  </button>
-                )}
                 <button
                   className={`action-btn ${!isCurrent ? "success" : ""}`}
                   onClick={() => handleSwitch(account.id)}
@@ -2575,25 +2538,66 @@ export function useCodexAccountsRenderers(context: Pick<ReturnType<typeof useCod
                       />
                     </button>
                   )}
-                <button
-                  className="action-btn"
-                  onClick={() =>
-                    handleExportByIds(
-                      [account.id],
-                      resolveSingleExportBaseName(account),
-                    )
-                  }
-                  title={t("common.shared.export.title", "导出")}
-                >
-                  <Upload size={14} />
-                </button>
-                <button
-                  className="action-btn danger"
-                  onClick={() => handleDelete(account.id)}
-                  title={t("common.recycleBin.move")}
-                >
-                  <Trash2 size={14} />
-                </button>
+                <ResponsiveDisclosure variant="row">
+                  {renderAddLocalAccessAccountButton(account, "action-btn")}
+                  {isNewApiAccount && (
+                    <button
+                      className="action-btn"
+                      onClick={() => setCockpitApiPanelAccountId(account.id)}
+                      title={t("codex.cockpitApi.servicePanel", "服务面板")}
+                    >
+                      <Database size={14} />
+                    </button>
+                  )}
+                  <button
+                    className="action-btn"
+                    onClick={() => openTagModal(account.id)}
+                    title={t("accounts.editTags", "编辑标签")}
+                  >
+                    <Tag size={14} />
+                  </button>
+                  {!isApiKeyAccount && !isNewApiAccount && (
+                    <button
+                      className={`action-btn ${hasCodexAccountNoteDetails(account) ? "active" : ""}`}
+                      onClick={() => openAccountNoteModal(account)}
+                      title={
+                        getCodexAccountNoteTitle(account, "") ||
+                        t("codex.accountNote.emptyTitle", "填写账号备注")
+                      }
+                      aria-label={t("codex.accountNote.title", "账号备注")}
+                    >
+                      <FileText size={14} />
+                    </button>
+                  )}
+                  {isApiKeyAccount && !isNewApiAccount && (
+                    <button
+                      className="action-btn"
+                      onClick={() => openApiKeyCredentialsModal(account)}
+                      title={t("instances.actions.edit", "编辑")}
+                    >
+                      <Pencil size={14} />
+                    </button>
+                  )}
+                  <button
+                    className="action-btn"
+                    onClick={() =>
+                      handleExportByIds(
+                        [account.id],
+                        resolveSingleExportBaseName(account),
+                      )
+                    }
+                    title={t("common.shared.export.title", "导出")}
+                  >
+                    <Upload size={14} />
+                  </button>
+                  <button
+                    className="action-btn danger"
+                    onClick={() => handleDelete(account.id)}
+                    title={t("common.recycleBin.move")}
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                </ResponsiveDisclosure>
               </div>
             </td>
           </tr>

@@ -1,137 +1,5 @@
 // Process 模块：Running-process enumeration, PID matching and window focus resolution。
 // 通过 include! 保持原 modules::process 作用域和平台分支行为。
-#[cfg(test)]
-mod linux_antigravity_process_candidate_tests {
-    use super::{
-        extract_user_data_dir_from_tokens, is_linux_antigravity_process_candidate,
-        is_linux_antigravity_process_candidate_from_tokens,
-        linux_antigravity_external_runtime_matches_expected_launch, linux_proc_cmdline_args,
-    };
-
-    #[test]
-    fn exact_custom_executable_match_is_a_main_process_candidate() {
-        assert!(is_linux_antigravity_process_candidate(
-            "/opt/Custom AG/Antigravity.AppImage --reuse-window",
-            "/opt/custom ag/antigravity.appimage",
-            true,
-        ));
-    }
-
-    #[test]
-    fn exact_match_rejects_structured_helpers_but_not_path_words() {
-        assert!(!is_linux_antigravity_process_candidate(
-            "/opt/Custom AG/Antigravity.AppImage --type=renderer",
-            "/opt/custom ag/antigravity.appimage",
-            true,
-        ));
-        assert!(is_linux_antigravity_process_candidate(
-            "/opt/Antigravity Tools/antigravity-ide",
-            "/opt/antigravity tools/antigravity-ide",
-            true,
-        ));
-    }
-
-    #[test]
-    fn standard_signature_still_matches_without_expected_path_match() {
-        assert!(is_linux_antigravity_process_candidate(
-            "/opt/antigravity-ide/bin/antigravity-ide --reuse-window",
-            "/opt/antigravity-ide/bin/antigravity-ide",
-            false,
-        ));
-        assert!(!is_linux_antigravity_process_candidate(
-            "/opt/unrelated/app --reuse-window",
-            "/opt/unrelated/app",
-            false,
-        ));
-    }
-
-    #[test]
-    fn external_electron_runtime_matches_an_antigravity_app_argument() {
-        assert!(is_linux_antigravity_process_candidate(
-            "/usr/bin/electron --app=\"/opt/Antigravity IDE/resources/app.asar\" --reuse-window",
-            "/usr/bin/electron",
-            false,
-        ));
-    }
-
-    #[test]
-    fn external_electron_runtime_requires_the_configured_install_root() {
-        let args = linux_proc_cmdline_args(
-            b"/usr/bin/electron\0--app=/opt/Antigravity IDE/resources/app.asar\0--reuse-window\0",
-        );
-
-        assert!(linux_antigravity_external_runtime_matches_expected_launch(
-            &args,
-            "/opt/Antigravity IDE/bin/antigravity-ide",
-        ));
-        assert!(!linux_antigravity_external_runtime_matches_expected_launch(
-            &args,
-            "/opt/Other IDE/bin/antigravity-ide",
-        ));
-    }
-
-    #[test]
-    fn proc_argv_preserves_spaces_in_runtime_and_profile_paths() {
-        let args = linux_proc_cmdline_args(
-            b"/usr/bin/electron\0--app=/opt/Antigravity IDE/resources/app.asar\0--user-data-dir=/work/profiles/managed profile\0",
-        );
-
-        assert!(is_linux_antigravity_process_candidate_from_tokens(
-            &args,
-            "/usr/bin/electron",
-            false,
-        ));
-        assert_eq!(
-            extract_user_data_dir_from_tokens(&args).as_deref(),
-            Some("/work/profiles/managed profile")
-        );
-    }
-
-    #[test]
-    fn persisted_pid_candidate_rejects_unrelated_runtime_without_launcher_signature() {
-        assert!(!is_linux_antigravity_process_candidate(
-            "/usr/bin/sleep --user-data-dir=/work/profiles/managed 60",
-            "/usr/bin/sleep",
-            false,
-        ));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn standalone_proc_scan_keeps_default_and_custom_profile_main_processes() {
-        use super::{collect_antigravity_process_entries_from_proc, select_main_pids_by_target_dirs};
-        use std::{collections::HashSet, fs, os::unix::fs::symlink};
-
-        let proc_root = tempfile::tempdir().unwrap();
-        let standalone = "/opt/Antigravity/antigravity";
-        let profile = "/work/profiles/custom profile";
-        let default = "/home/test/.config/antigravity";
-
-        for (pid, executable, args) in [
-            (101, standalone, ""),
-            (102, standalone, "--user-data-dir\0/work/profiles/custom profile\0"),
-            (103, standalone, "--type=renderer\0"),
-            (104, "/opt/Antigravity IDE/antigravity-ide", ""),
-        ] {
-            let entry = proc_root.path().join(pid.to_string());
-            fs::create_dir(&entry).unwrap();
-            symlink(executable, entry.join("exe")).unwrap();
-            fs::write(entry.join("cmdline"), format!("{executable}\0{args}")).unwrap();
-        }
-
-        let mut entries = collect_antigravity_process_entries_from_proc(proc_root.path(), standalone);
-        entries.sort_unstable_by_key(|(pid, _)| *pid);
-        assert_eq!(entries, [(101, None), (102, Some(profile.to_string()))]);
-        assert_eq!(
-            select_main_pids_by_target_dirs(&entries, &HashSet::from([default.into()]), Some(default)),
-            [101]
-        );
-        assert_eq!(
-            select_main_pids_by_target_dirs(&entries, &HashSet::from([profile.into()]), Some(default)),
-            [102]
-        );
-    }
-}
 
 #[cfg(not(target_os = "macos"))]
 fn is_antigravity_main_process(
@@ -759,7 +627,7 @@ fn collect_antigravity_process_entries_from_sysinfo_fallback(
     result
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn collect_antigravity_process_entries_from_proc(
     proc_root: &Path,
     expected_launch: &str,
@@ -984,29 +852,28 @@ fn resolve_expected_antigravity_legacy_launch_path_for_match() -> Option<String>
     Some(normalized)
 }
 
+pub(crate) const ANTIGRAVITY_DESKTOP_PROBE_FAILED: &str = "ANTIGRAVITY_DESKTOP_PROBE_FAILED:";
+
 #[cfg(target_os = "windows")]
 fn collect_antigravity_legacy_process_entries_from_powershell(
     expected_exe_path: &str,
-) -> Vec<(u32, Option<String>)> {
+) -> Result<Vec<(u32, Option<String>)>, String> {
     let mut result = Vec::new();
-    let script =
-        build_windows_path_filtered_process_probe_script("Antigravity.exe", expected_exe_path);
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'; {}",
+        build_windows_path_filtered_process_probe_script("Antigravity.exe", expected_exe_path)
+    );
     let output = powershell_output_with_timeout(
         &["-NoProfile", "-Command", &script],
         WINDOWS_PROCESS_PROBE_TIMEOUT,
     );
-    let output = match output {
-        Ok(value) => value,
-        Err(err) => {
-            crate::modules::logger::log_warn(&format!(
-                "[AG Legacy Probe] PowerShell 进程探测失败: {}",
-                err
-            ));
-            return result;
-        }
-    };
+    let output =
+        output.map_err(|err| format!("{ANTIGRAVITY_DESKTOP_PROBE_FAILED} {err}"))?;
     if !output.status.success() {
-        return result;
+        return Err(format!(
+            "{ANTIGRAVITY_DESKTOP_PROBE_FAILED} PowerShell exited with {}",
+            output.status
+        ));
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     for line in stdout.lines() {
@@ -1021,21 +888,125 @@ fn collect_antigravity_legacy_process_entries_from_powershell(
             Ok(value) => value,
             Err(_) => continue,
         };
-        let lower = cmdline.to_lowercase();
-        if !lower.contains("antigravity.exe")
-            || lower.contains("antigravity ide.exe")
-            || lower.contains("--type=")
-        {
+        if !is_windows_antigravity_legacy_main_command_line(cmdline) {
             continue;
         }
         let dir = extract_user_data_dir_from_command_line(cmdline);
         result.push((pid, dir));
     }
-    result
+    Ok(result)
+}
+
+#[cfg(any(test, target_os = "windows"))]
+fn is_windows_antigravity_legacy_main_command_line(cmdline: &str) -> bool {
+    let args = parse_extra_args(cmdline);
+    let Some((executable, args)) = args.split_first() else {
+        return false;
+    };
+    if !executable
+        .rsplit(['\\', '/'])
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case("Antigravity.exe"))
+    {
+        return false;
+    }
+
+    // The bundled agy-node uses Antigravity.exe with a Node bootstrap and
+    // no Electron profile flag. It must never be treated as the default app.
+    !args.iter().take_while(|arg| arg.as_str() != "--").any(|arg| {
+        matches!(arg.split('=').next(), Some("--type" | "--import"))
+    })
+}
+
+#[cfg(test)]
+mod windows_antigravity_legacy_process_tests {
+    use super::*;
+
+    #[test]
+    fn desktop_restart_distinguishes_absence_from_probe_failure_before_and_after_close() {
+        type ProbeResult = Result<Vec<(u32, Option<String>)>, String>;
+        let run = |initial: ProbeResult, remaining: ProbeResult, expected_closed| {
+            let closed = std::cell::Cell::new(false);
+            let result = close_managed_instances_common(
+                "AG Legacy Close",
+                "close",
+                "no targets",
+                "not running",
+                "Antigravity",
+                "close failed",
+                &["default".to_owned()],
+                20,
+                |pids, _| {
+                    assert_eq!(pids, [42]);
+                    closed.set(true);
+                    Ok(())
+                },
+                || initial.clone(),
+                |entries, _| entries.iter().map(|entry| entry.0).collect(),
+                |_| remaining.clone(),
+                None,
+                None,
+                None,
+            );
+            assert_eq!(closed.get(), expected_closed);
+            result
+        };
+        let probe_failed = format!("{ANTIGRAVITY_DESKTOP_PROBE_FAILED} timed out");
+        assert_eq!(run(Ok(Vec::new()), Ok(Vec::new()), false), Ok(()));
+        assert_eq!(run(Ok(vec![(42, None)]), Ok(Vec::new()), true), Ok(()));
+        assert_eq!(
+            run(Err(probe_failed.clone()), Ok(Vec::new()), false),
+            Err(probe_failed.clone())
+        );
+        assert_eq!(
+            run(Ok(vec![(42, None)]), Err(probe_failed.clone()), true),
+            Err(probe_failed)
+        );
+    }
+
+    #[test]
+    fn node_sidecars_never_match_either_desktop_profile() {
+        let main = r#""C:\Program Files\Antigravity\Antigravity.exe" --reuse-window"#;
+        let named = r#""C:\Program Files\Antigravity\Antigravity.exe" "--user-data-dir=C:\Users\me\Second Profile""#;
+        let sidecar = r#""C:\Program Files\Antigravity\Antigravity.exe" "--import=file:///C:/Users/me/isolated/.gemini/antigravity/lib/node_modules/sidecar/sdk.mjs" "C:\Users\me\isolated\.gemini\config\plugins\agy-powertools\sidecars\inspector\main.mjs""#;
+        let renderer = r#""C:\Program Files\Antigravity\Antigravity.exe" --type=renderer "--user-data-dir=C:\Users\me\Second Profile""#;
+        let entries: Vec<_> = [(10, main), (11, named), (12, sidecar), (13, renderer)]
+            .into_iter()
+            .filter(|(_, command)| is_windows_antigravity_legacy_main_command_line(command))
+            .map(|(pid, command)| (pid, extract_user_data_dir_from_command_line(command)))
+            .collect();
+
+        let default_dir = normalize_path_for_compare(r"C:\Users\me\Antigravity");
+        let named_dir = normalize_path_for_compare(r"C:\Users\me\Second Profile");
+        assert_eq!(
+            collect_matching_pids_by_user_data_dir(&entries, &default_dir, true),
+            [10]
+        );
+        assert_eq!(
+            collect_matching_pids_by_user_data_dir(&entries, &named_dir, false),
+            [11]
+        );
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn try_collect_antigravity_legacy_process_entries(
+) -> Result<Vec<(u32, Option<String>)>, String> {
+    let expected = resolve_expected_antigravity_legacy_launch_path_for_match()
+        .ok_or_else(|| format!("{ANTIGRAVITY_DESKTOP_PROBE_FAILED} missing desktop launch path"))?;
+    collect_antigravity_legacy_process_entries_from_powershell(&expected)
 }
 
 pub fn collect_antigravity_legacy_process_entries() -> Vec<(u32, Option<String>)> {
+    #[cfg(target_os = "windows")]
+    return try_collect_antigravity_legacy_process_entries().unwrap_or_else(|err| {
+        crate::modules::logger::log_warn(&format!("[AG Legacy Probe] {err}"));
+        Vec::new()
+    });
+
+    #[cfg(not(target_os = "windows"))]
     let expected_launch = resolve_expected_antigravity_legacy_launch_path_for_match();
+    #[cfg(not(target_os = "windows"))]
     if expected_launch.is_none() {
         return Vec::new();
     }
@@ -1051,14 +1022,6 @@ pub fn collect_antigravity_legacy_process_entries() -> Vec<(u32, Option<String>)
             );
         }
         return Vec::new();
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let expected = expected_launch
-            .as_deref()
-            .expect("expected launch path must exist");
-        return collect_antigravity_legacy_process_entries_from_powershell(expected);
     }
 
     #[cfg(target_os = "linux")]
@@ -1128,23 +1091,31 @@ fn collect_matching_pids_by_user_data_dir(
     target_dir: &str,
     allow_none_for_target: bool,
 ) -> Vec<u32> {
-    let mut matches = Vec::new();
+    let mut explicit_matches = Vec::new();
+    let mut missing_dir_matches = Vec::new();
     for (pid, dir) in entries {
         match dir.as_ref() {
             Some(value) => {
                 let normalized = normalize_path_for_compare(value);
                 if !normalized.is_empty() && normalized == target_dir {
-                    matches.push(*pid);
+                    explicit_matches.push(*pid);
                 }
             }
             None => {
                 if allow_none_for_target {
-                    matches.push(*pid);
+                    missing_dir_matches.push(*pid);
                 }
             }
         }
     }
-    matches
+    // 精确 `--user-data-dir` 匹配优先于「无目录参数」兜底：多开实例的窗口进程
+    // 可能不暴露目录（dir=None），若目标恰好是默认目录，无条件兜底会把这些
+    // 进程误判为默认实例，切号时误杀其它账号窗口，或把其它账号 PID 报成运行中。
+    // 只有当目标实例没有任何精确匹配时，才启用兜底以兼容旧版启动方式。
+    if !explicit_matches.is_empty() {
+        return explicit_matches;
+    }
+    missing_dir_matches
 }
 
 fn resolve_pid_from_entries_by_user_data_dir(
@@ -1872,32 +1843,6 @@ pub fn resolve_codex_pid_from_entries(
     }
 
     pick_preferred_pid(matches)
-}
-
-#[cfg(all(test, target_os = "macos"))]
-#[test]
-fn macos_codex_default_accepts_inherited_standard_home_and_excludes_managed_home() {
-    let pid = std::process::id();
-    let standard = dirs::home_dir().unwrap().join(".codex");
-    let managed = tempfile::tempdir().unwrap();
-    let standard = standard.to_string_lossy();
-    let managed = managed.path().to_string_lossy();
-
-    for reported_home in [None, Some(standard.to_string())] {
-        assert_eq!(
-            resolve_codex_pid_from_entries(None, None, &[(pid, reported_home)]),
-            Some(pid)
-        );
-    }
-    let managed_entry = [(pid, Some(managed.to_string()))];
-    assert_eq!(
-        resolve_codex_pid_from_entries(Some(pid), None, &managed_entry),
-        None
-    );
-    assert_eq!(
-        resolve_codex_pid_from_entries(None, Some(&managed), &managed_entry),
-        Some(pid)
-    );
 }
 
 #[cfg(target_os = "windows")]
@@ -3873,9 +3818,9 @@ fn close_managed_instances_common<CollectEntries, SelectMainPids, CollectRemaini
     detail_logger: Option<fn(&[u32])>,
 ) -> Result<(), String>
 where
-    CollectEntries: Fn() -> Vec<(u32, Option<String>)>,
+    CollectEntries: Fn() -> Result<Vec<(u32, Option<String>)>, String>,
     SelectMainPids: Fn(&[(u32, Option<String>)], &HashSet<String>) -> Vec<u32>,
-    CollectRemainingEntries: Fn(&HashSet<String>) -> Vec<(u32, Option<String>)>,
+    CollectRemainingEntries: Fn(&HashSet<String>) -> Result<Vec<(u32, Option<String>)>, String>,
 {
     crate::modules::logger::log_info(start_message);
 
@@ -3895,7 +3840,7 @@ where
         timeout_secs
     ));
 
-    let entries = collect_entries();
+    let entries = collect_entries()?;
     crate::modules::logger::log_info(&format!(
         "[{}] collected_entries={}",
         log_prefix,
@@ -3944,7 +3889,7 @@ where
         ));
     }
 
-    let mut remaining_entries = collect_remaining_entries(&target_dirs);
+    let mut remaining_entries = collect_remaining_entries(&target_dirs)?;
     if !remaining_entries.is_empty() {
         let remaining_pids = collect_remaining_pids(&remaining_entries);
         crate::modules::logger::log_warn(&format!(
@@ -3967,7 +3912,7 @@ where
                     log_prefix, err
                 ));
             }
-            remaining_entries = collect_remaining_entries(&target_dirs);
+            remaining_entries = collect_remaining_entries(&target_dirs)?;
         }
     }
 

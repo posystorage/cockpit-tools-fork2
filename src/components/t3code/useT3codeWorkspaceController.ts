@@ -292,6 +292,22 @@ export function useT3codeWorkspaceController() {
     }
   }, [refreshingAll, loading, busyInstanceId, restarting, targetId, loadApiServiceQuota]);
 
+  const retryProviderModels = useCallback(async (instance: T3CodeProviderInstanceView) => {
+    setBusyInstanceId(instance.instanceId);
+    setMessage(null);
+    try {
+      await service.retryT3codeProviderModels({
+        t3InstanceId: targetId === DEFAULT_T3_INSTANCE ? null : targetId,
+        providerInstanceId: instance.instanceId,
+      });
+      await loadWorkspace(targetId, true);
+    } catch (error) {
+      setMessage({ tone: 'error', text: String(error) });
+    } finally {
+      setBusyInstanceId(null);
+    }
+  }, [targetId, loadWorkspace]);
+
   const handleStartOrRestart = useCallback(async () => {
     if (restarting || busyInstanceId) return;
     setRestarting(true);
@@ -309,6 +325,7 @@ export function useT3codeWorkspaceController() {
 
   const addProviderAccount = useCallback(
     async (driver: T3CodeDriverKind, accountId: string) => {
+      const spec = getT3codePlatformSpec(driver);
       const target = getDefaultProvider(activeWorkspace, driver);
       const hasAccounts = activeWorkspace?.providerInstances.some(
         (row) => row.driver === driver && (row.boundAccountId || row.boundAccountEmail || !row.isBuiltinDefault),
@@ -324,7 +341,7 @@ export function useT3codeWorkspaceController() {
           instanceId,
           driver,
           displayName: useDefault
-            ? target?.displayName ?? getT3codePlatformSpec(driver).label
+            ? target?.displayName ?? spec.label
             : suggestInstanceName(driver, account, gatewayName),
           bindAccountId: accountId,
         });
@@ -420,6 +437,7 @@ export function useT3codeWorkspaceController() {
     loadWorkspace,
     loadApiServiceQuota,
     handleRefreshAll,
+    retryProviderModels,
     handleStartOrRestart,
     addProviderAccount,
     switchProviderAccount,

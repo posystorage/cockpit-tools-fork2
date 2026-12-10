@@ -1,16 +1,15 @@
+import { ResponsiveDisclosure } from '../components/ResponsiveDisclosure';
 import { CodexKeyMonthlyTokenAlert } from '../components/codex/CodexKeyMonthlyTokenAlert';
 import { CodexClaudeCodeSettings } from "../components/codex/CodexClaudeCodeSettings";
 import { CodexApiModelRefreshButton } from "../components/codex/CodexApiModelRefreshButton";
 import { appendClaudeCodeModelAliases } from "../utils/codexServiceModelAliases";
 import { ModalErrorMessage } from "../components/ModalErrorMessage";
 import { CodexKeyBudgetEditor, CodexKeyBudgetSummary } from '../components/codex/CodexKeyBudgetEditor';
-import { requestCodexOfficialAuthorizationManagement } from "../utils/codexAccountServiceNavigation";
 import { CodexServiceAccountDetails } from "../components/codex/CodexServiceAccountDetails";
 import { codexServiceDisplayRows } from "../utils/chatgptPlanOverview";
 import { countCodexServiceSourceAccounts } from "../utils/codexServiceMemberView";
 import { codexServiceAccountSources } from "../utils/codexServiceAccountStats";
 import { summarizeAccountPoolHealth } from "../components/codex/codexLocalAccessModalModel";
-import { CodexServiceMemberAuthorization } from "../components/codex/CodexServiceMemberAuthorization";
 import { CodexPoolAccountConcurrency } from "../components/codex/CodexPoolAccountConcurrency";
 import { CodexPoolQuotaFloor } from "../components/codex/CodexPoolQuotaFloor";
 import { CodexLongContextRateInputs } from "../components/codex/CodexLongContextRateInputs";
@@ -473,46 +472,48 @@ export function CodexApiServiceView(props: CodexApiServiceViewProps) {
             </div>
           </div>
           <div className="codex-api-service-hero-actions">
-            <button
-              type="button"
-              className="btn btn-secondary"
-              onClick={() => void reloadState()}
-              disabled={busy || activating || testDialogRunning || sidecarRestarting}
-            >
-              <RefreshCw size={14} />
-              {t("codex.localAccess.refreshStats", "刷新统计")}
-            </button>
-            <button
-              type="button"
-              className="btn btn-secondary"
-              onClick={() => void handleRestartSidecar()}
-              disabled={!collection || busy || activating || sidecarRestarting}
-              title={t("codex.localAccess.restartAction")}
-            >
-              <RefreshCw
-                size={14}
-                className={sidecarRestarting ? "loading-spinner" : ""}
-              />
-              {t("codex.localAccess.restartAction")}
-            </button>
-            <button
-              type="button"
-              className="btn btn-secondary"
-              onClick={handleOpenTestDialog}
-              disabled={
-                !collection ||
-                busy ||
-                activating ||
-                state?.preparing ||
-                testDialogRunning
-              }
-            >
-              <ShieldCheck
-                size={14}
-                className={testDialogRunning ? "loading-spinner" : ""}
-              />
-              {t("codex.localAccess.testAction", "测试")}
-            </button>
+            <ResponsiveDisclosure>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => void reloadState()}
+                disabled={busy || activating || testDialogRunning || sidecarRestarting}
+              >
+                <RefreshCw size={14} />
+                {t("codex.localAccess.refreshStats", "刷新统计")}
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => void handleRestartSidecar()}
+                disabled={!collection || busy || activating || sidecarRestarting}
+                title={t("codex.localAccess.restartAction")}
+              >
+                <RefreshCw
+                  size={14}
+                  className={sidecarRestarting ? "loading-spinner" : ""}
+                />
+                {t("codex.localAccess.restartAction")}
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={handleOpenTestDialog}
+                disabled={
+                  !collection ||
+                  busy ||
+                  activating ||
+                  state?.preparing ||
+                  testDialogRunning
+                }
+              >
+                <ShieldCheck
+                  size={14}
+                  className={testDialogRunning ? "loading-spinner" : ""}
+                />
+                {t("codex.localAccess.testAction", "测试")}
+              </button>
+            </ResponsiveDisclosure>
             <button
               type="button"
               className={`btn ${apiServiceIsCurrent ? "btn-secondary" : "btn-primary"}`}
@@ -1940,7 +1941,6 @@ export function CodexApiServiceView(props: CodexApiServiceViewProps) {
                           <CodexPoolAccountConcurrency disabled={busy} value={collection.accountConcurrencyLimits?.[account.id] ?? null}
                             onSave={async (value) => setState(await codexLocalAccessService.updateCodexLocalAccessAccountConcurrencyLimit(account.id, value))} />
                         )}
-                        <CodexServiceMemberAuthorization account={account} accounts={localAccessAccounts} grants={planGrants.accounts} memberIds={collection?.accountIds ?? []} pausedAccountIds={collection?.pausedAccountIds} />
                         <div className="codex-api-service-account-card-actions">
                           {isBackupAccount && (
                             <label
@@ -3895,9 +3895,7 @@ export function CodexApiServiceView(props: CodexApiServiceViewProps) {
         onRecoverAll={handleRecoverAccounts}
         onReauthorize={(accountId) => {
           setHealthModalOpen(false);
-          const account = localAccessAccounts.find((item) => item.id === accountId);
-          if (account && (isCodexChatgptPlanAccount(account) || collection?.officialAccountBindings?.[account.id])) requestCodexOfficialAuthorizationManagement();
-          else requestCodexOpenAddAccount({ targetAccountId: accountId, tab: "tempLogin" });
+          requestCodexOpenAddAccount({ targetAccountId: accountId, tab: "tempLogin" });
         }}
       />
 

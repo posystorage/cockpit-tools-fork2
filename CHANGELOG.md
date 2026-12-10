@@ -10,6 +10,217 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [1.5.10] - 2026-12-09
+
+### Fork adaptations
+
+- Fingerprint testing starts with GPT-6.2 Sol and GPT-6.2 Astra selected on first use and preserves saved choices.
+- Follow upstream's retirement of separate ChatGPT authorization. Keep API Service membership and key scopes; accounts without usable local credentials are paused.
+- Retain Rust API Service dispatch controls, request history, and per-instance desktop options. Shared quota display rewriting remains disabled.
+- Include the standalone CLI in Windows and macOS desktop builds, including the Windows portable archive and the macOS Universal app.
+
+### Added
+
+- **New Orca platform.** Link supported accounts to Orca's default instance, manage workspaces and launch settings, and view local token usage and account quotas. Orca follows the proxy settings for supported accounts and flags expired CodeBuddy sign-ins. Import local Orca Codex and Claude Code accounts and check quotas on the Dashboard or in the system tray. With a Codex OAuth account, you can switch Orca's default Codex provider to OpenAI or use a separate profile to show native ChatGPT quotas while keeping your existing login. Cockpit shows the reason if an account or launch setting fails to sync. [#3504](https://github.com/jlcodes99/cockpit-tools/issues/3504) [#3424](https://github.com/jlcodes99/cockpit-tools/issues/3424) [#3368](https://github.com/jlcodes99/cockpit-tools/issues/3368)
+- **Account Recycle Bin** can search by name or email and filter by subscription plan in Codex, Antigravity, and Gemini Desktop.
+- **Antigravity Token Usage** adds quota capacity estimates for total and remaining 5-hour and weekly tokens by account, tier, or reset cycle. Cost estimates use the official API prices in effect at the time of usage. The Dashboard adds a 14-day Pro quota forecast with daily demand, covered tokens, reset times, and per-account contributions. It updates when a time slot ends or a quota reading expires. [#3550](https://github.com/jlcodes99/cockpit-tools/pull/3550) [#3499](https://github.com/jlcodes99/cockpit-tools/pull/3499) [#3523](https://github.com/jlcodes99/cockpit-tools/pull/3523) [#3496](https://github.com/jlcodes99/cockpit-tools/issues/3496)
+- **CodeBuddy and CodeBuddy CN** add an opt-in terminal account-following mode in the CLI launch dialog. With it enabled, running `codebuddy` in Windows PowerShell or macOS and Linux zsh or bash uses the account selected in Cockpit. [#3483](https://github.com/jlcodes99/cockpit-tools/pull/3483)
+- **Codex account tests** can pin a custom question and restore it when you select Custom or restart the app. [#3493](https://github.com/jlcodes99/cockpit-tools/issues/3493)
+- **Provider presets** add Impact Relay, TopxAI, RuAPI, Infer by Flow7, and Brocoding for Codex, Claude Code, and Claude Desktop. [#3507](https://github.com/jlcodes99/cockpit-tools/pull/3507) [#3543](https://github.com/jlcodes99/cockpit-tools/pull/3543) [#3534](https://github.com/jlcodes99/cockpit-tools/pull/3534) [#3533](https://github.com/jlcodes99/cockpit-tools/pull/3533) [#3526](https://github.com/jlcodes99/cockpit-tools/pull/3526)
+- **Antigravity Wakeup Tasks** let you set a minimum cooldown for ordinary quota-reset wakeups, with a default of 10 minutes. [#3525](https://github.com/jlcodes99/cockpit-tools/pull/3525) [#3501](https://github.com/jlcodes99/cockpit-tools/issues/3501)
+
+### Changed
+
+- **Account proxies** are configured from the linked account's platform or Proxy Management. T3 Code follows those settings for supported accounts, including when T3 Code launches the international edition of Qoder. The platform selector under **Proxy Management → Accounts** shows icons to the left of the platform names.
+- **Account cards**, including the Codex API Service card, use a consistent order for bottom actions. Buttons wrap in order on narrow cards.
+- **Lists, menus, and dialogs** use auto-hiding overlay scrollbars to keep content from shifting. Browser selectors, account filters, and account action menus stay open while their scrollbars are dragged. [#3370](https://github.com/jlcodes99/cockpit-tools/pull/3370)
+
+### Fixed
+
+- **Antigravity** honors the Claude monitoring toggle for Claude quota groups with newly introduced windows. On Windows, if Cockpit cannot verify that the desktop app has stopped during a shared sign-in switch, it saves the new credentials and asks you to close and reopen the app. [#3552](https://github.com/jlcodes99/cockpit-tools/issues/3552)
+- **Windows** uses WebView2's low-memory target while the main window is minimized or hidden in the tray and restores the normal target when the window returns. Scheduled quota refreshes continue when users choose to keep Cockpit in the tray from the close dialog. [#3555](https://github.com/jlcodes99/cockpit-tools/issues/3555)
+- **CodeBuddy CN** updates the current account badge in the open account overview after the desktop account is switched from Cockpit CLI. [#3554](https://github.com/jlcodes99/cockpit-tools/pull/3554)
+- **Antigravity usage** groups records by their historical local time, correcting date shifts around daylight saving changes. [#3541](https://github.com/jlcodes99/cockpit-tools/pull/3541)
+- **T3 Code usage** falls back to all providers when the selected provider is absent after changing instances or date ranges. The T3 directory filter respects POSIX path case. [#3549](https://github.com/jlcodes99/cockpit-tools/pull/3549) [#3540](https://github.com/jlcodes99/cockpit-tools/pull/3540)
+- **T3 Code Antigravity models** show interrupted or timed-out refreshes and can be retried from the account overview. Antigravity quota diagnostics identify interrupted connections to Google and show the agy version, executable path, and proxy source.
+- **Antigravity quota refresh** shows the latest quota and time after a successful refresh and keeps the last result visible when a refresh fails. Region eligibility errors have a separate notice. Accounts set to Follow inherit Cockpit's unified proxy. Each account keeps a stable `agy` installation ID across refreshes to reduce repeated verification prompts. [#3544](https://github.com/jlcodes99/cockpit-tools/issues/3544) [#3545](https://github.com/jlcodes99/cockpit-tools/pull/3545) [#3564](https://github.com/jlcodes99/cockpit-tools/issues/3564)
+- **Antigravity account overview** supports one-click installation of official CLI packages larger than 160 MiB. Compact cards show 5-hour and weekly balances for each available quota pool, and the legend reflects the available pools. [#3488](https://github.com/jlcodes99/cockpit-tools/issues/3488) [#3536](https://github.com/jlcodes99/cockpit-tools/pull/3536)
+- **Antigravity Token Usage** counts messages inherited by forked conversations once, correcting inflated usage totals and estimated costs. [#3560](https://github.com/jlcodes99/cockpit-tools/pull/3560)
+- **Antigravity Wakeup Tasks** wake only eligible accounts and models on quota reset, retain saved targets that are temporarily unavailable, and run correctly across midnight. [#3535](https://github.com/jlcodes99/cockpit-tools/pull/3535) [#3537](https://github.com/jlcodes99/cockpit-tools/pull/3537) [#3538](https://github.com/jlcodes99/cockpit-tools/pull/3538)
+- **Antigravity on Windows** keeps the main desktop window grouped with its pinned taskbar shortcut when launched from Cockpit and reduces slow window switching after long periods of background quota refreshes. [#3532](https://github.com/jlcodes99/cockpit-tools/issues/3532) [#3542](https://github.com/jlcodes99/cockpit-tools/pull/3542) [#3567](https://github.com/jlcodes99/cockpit-tools/pull/3567)
+- **CodeBuddy** clearly marks expired sign-ins and labels previously fetched credits in the China and international account lists and in T3 Code.
+- **WorkBuddy** can carry over local conversations and workspaces when switching accounts after an unexpected sign-out. [#3562](https://github.com/jlcodes99/cockpit-tools/pull/3562)
+- **Proxy Resources** fixes composite strategy tests that timed out even when the individual nodes could start successfully. [#3566](https://github.com/jlcodes99/cockpit-tools/pull/3566)
+- **Codex API Service** fixes false authorization errors involving linked WorkBuddy accounts and can try another account for the same model when a candidate is rejected before sending. If the original account runs out of quota, WebSocket reconnection can resume the full conversation on an available backup account. [#3510](https://github.com/jlcodes99/cockpit-tools/issues/3510) [#3516](https://github.com/jlcodes99/cockpit-tools/pull/3516) [#3547](https://github.com/jlcodes99/cockpit-tools/pull/3547) [#3513](https://github.com/jlcodes99/cockpit-tools/pull/3513)
+- **Codex SSH Sync** offers per-server compatibility for continuing existing remote chats after switching to a compatible third-party provider. It also fixes old remote sign-ins overriding the newly synced login and false account mismatch errors when reconnecting with an OAuth-linked API key. [#3503](https://github.com/jlcodes99/cockpit-tools/pull/3503) [#3522](https://github.com/jlcodes99/cockpit-tools/pull/3522) [#3491](https://github.com/jlcodes99/cockpit-tools/issues/3491) [#3495](https://github.com/jlcodes99/cockpit-tools/issues/3495)
+- **Codex startup and switching** can continue when disk space is too low for a session backup and shows that automatic repair was deferred. Switching accounts or detaching the local API service restores the previous connection settings and preserves custom endpoints. On macOS, MCP commands installed through Homebrew or similar paths remain discoverable after restarting Codex from the app. [#3524](https://github.com/jlcodes99/cockpit-tools/pull/3524) [#3512](https://github.com/jlcodes99/cockpit-tools/issues/3512) [#3521](https://github.com/jlcodes99/cockpit-tools/pull/3521)
+- **Codex statistics** marks estimated totals as unavailable when pricing is missing and shows which usage is unpriced. Usage curves no longer overshoot quiet periods next to spikes. Quota history advances its date ranges automatically and shows when quota readings disappear or return. [#3508](https://github.com/jlcodes99/cockpit-tools/pull/3508) [#3514](https://github.com/jlcodes99/cockpit-tools/pull/3514) [#3520](https://github.com/jlcodes99/cockpit-tools/pull/3520) [#3517](https://github.com/jlcodes99/cockpit-tools/pull/3517)
+- **T3 Code** can fetch workspace information through the configured Codex account proxy while using the local API service, and waits for an active proxy sync before restarting. Its 24-hour usage chart shows idle hours and includes the date and time zone on hover. [#3494](https://github.com/jlcodes99/cockpit-tools/pull/3494) [#3506](https://github.com/jlcodes99/cockpit-tools/pull/3506)
+- **Cursor** shows the correct merged Grok Build subscription tier, including `Plus` and `Premium`. [#3489](https://github.com/jlcodes99/cockpit-tools/pull/3489)
+- **macOS status bar** opens the native quota panel even while another app is in full screen. [#3530](https://github.com/jlcodes99/cockpit-tools/pull/3530)
+- **Settings and account export** keep the latest settings when you make quick edits or leave the page, and preserve the selected accounts and destination when reopening an export dialog. Codex Quick Settings shows the correct auto-switch threshold guidance. [#3515](https://github.com/jlcodes99/cockpit-tools/pull/3515) [#3509](https://github.com/jlcodes99/cockpit-tools/pull/3509) [#3528](https://github.com/jlcodes99/cockpit-tools/pull/3528)
+- **Account lists and dialogs** show partial selections correctly, improve keyboard focus in filters, the Recycle Bin, and window-close confirmation, and preserve normal input method controls when composing tags. [#3505](https://github.com/jlcodes99/cockpit-tools/pull/3505) [#3539](https://github.com/jlcodes99/cockpit-tools/pull/3539) [#3527](https://github.com/jlcodes99/cockpit-tools/pull/3527) [#3519](https://github.com/jlcodes99/cockpit-tools/pull/3519) [#3518](https://github.com/jlcodes99/cockpit-tools/pull/3518)
+
+## [1.5.9] - 2026-12-05
+
+### Added
+
+- **Codex on macOS** adds support in the account proxy dialog for using the client's own proxy settings, saving per-account proxy environment variables, and checking the exit country before launching from Cockpit Tools. When using the macOS system proxy, the check follows its bypass and PAC rules for the destination.
+
+### Changed
+
+- **Antigravity** puts the authorization link above the actions in the Add Account dialog. Each Google OAuth action gets its own row, with browser selection beside the open action. A separate confirmation button sits beside the field for pasting callback URLs.
+- **Antigravity** confirms account addition once the account and notes are saved. Quota refresh runs in the background and updates the account card when it finishes.
+- **Antigravity** lets you hide the Common Settings panel from Account Overview and show it again in Quick Settings or General Settings.
+- **Antigravity** shows Google AI Ultra plans as `ULTRA 5X` and `ULTRA 20X` in account badges.
+- **Antigravity on Windows** aligns Account Overview with macOS by removing the Active Accounts table, per-instance badges, and quota-window cost estimates. Account lists and instance account pickers follow the same sort rules on both systems.
+- **Antigravity** uses the same Switch and Launch dialog in Account Overview and Dashboard for the main desktop instance, IDE, and CLI. Choose an account for a named desktop instance and launch it from the Instances page. [#3486](https://github.com/jlcodes99/cockpit-tools/issues/3486)
+
+### Fixed
+
+- **Antigravity** looks up the subscription through the account's configured route when `agy` returns quota without plan details. It prefers an active paid tier and keeps the quota already returned, so accounts such as Google AI Ultra 5x show the correct badge. [#3487](https://github.com/jlcodes99/cockpit-tools/issues/3487)
+
+## [1.5.8] - 2026-12-05
+
+### Added
+
+- **Settings → Data Management** shows estimated storage use for Cockpit Tools and its managed instances, with a breakdown for worktrees, sessions, runtimes, and caches. Instance cleanup reports the estimated size removed and the change in available disk space.
+- **Account authorization** lets you choose a browser for external sign-in links across platforms, including Qoder and Qoder CN. Add a custom browser by selecting its application or entering its path. Remember the choice for the account when known, or for the platform when adding an account. [#3469](https://github.com/jlcodes99/cockpit-tools/issues/3469)
+- **Local MCP, CLI, and Agent Skill** let AI clients list accounts, read or refresh quota, switch and launch clients, and manage Codex API Service members. They can check the default Codex instance and use quota to choose a provider account inside T3 Code. Settings → About → Command-line tools provides a combined setup prompt that checks the desktop connection, plus separate prompts, raw MCP configuration, and Skill export.
+- **Command-line tools** in Settings → About lets macOS and Windows users install `cockpit-cli`, add it to PATH, and copy a command that checks the connection to the desktop app.
+- **Antigravity on Windows** can sync an account switch to selected active SSH hosts after verifying each host’s identity. Configure synchronization in General Settings or Antigravity Quick Settings. [#3417](https://github.com/jlcodes99/cockpit-tools/pull/3417)
+- **Antigravity on Windows** supports isolated accounts and quota-based auto-switch for named desktop instances, shows which accounts are running, and includes their local data in Token Usage. [#3414](https://github.com/jlcodes99/cockpit-tools/pull/3414)
+- **CodeBuddy CN** can apply the selected account’s sign-in state to the CodeBuddy extension in VS Code and to JetBrains IDEs after confirmation. The change takes effect when the editor restarts. [#3460](https://github.com/jlcodes99/cockpit-tools/pull/3460)
+- **CodeBuddy CN** supports applying the selected account's sign-in state to the CodeBuddy CLI. [#3478](https://github.com/jlcodes99/cockpit-tools/pull/3478)
+- **CodeBuddy CN** can add accounts by scanning a WeChat DevTools sign-in QR code with WeChat and confirming sign-in. [#3405](https://github.com/jlcodes99/cockpit-tools/pull/3405)
+- **Claude Desktop on Windows** can sync the Claude Code session list across local accounts when switching accounts in the default profile. [#3442](https://github.com/jlcodes99/cockpit-tools/pull/3442)
+- **Codex API Service** lists live models from configured WorkBuddy accounts and refreshes their catalogs in the background. [#3437](https://github.com/jlcodes99/cockpit-tools/pull/3437)
+- **Antigravity** supports authenticated proxy addresses and explicit no-proxy mode per account. Managed exits apply to desktop and CLI launches, OAuth refresh, and quota requests. [#3378](https://github.com/jlcodes99/cockpit-tools/pull/3378)
+
+### Changed
+
+- **Codex API Service** hides the independent ChatGPT authorization option. Existing members use their local Codex credentials, while older entries that only have an independent authorization are paused.
+- **Diagnostic details** group account information, status, and error messages in Antigravity, Codex, CodeBuddy, CodeBuddy CN, and WorkBuddy. Codex request details show the outcome before request metrics.
+- **Antigravity quota refresh** tries `agy` first, falls back to the legacy API if it fails, and shows a single top-of-page guide to install or configure `agy` when it is missing or outdated instead of repeating missing-CLI warnings on every card. Account cards can still open error details to view and copy account-specific CLI errors such as region eligibility even when the legacy API returns quota.
+- **Antigravity** explains which desktop language changes stay local, when automatic quota refresh contacts Google, and the account risks of running wakeup tasks. [#3380](https://github.com/jlcodes99/cockpit-tools/issues/3380)
+- **Antigravity** pauses automatic polling for the active account while Quota Capsule is providing live quota updates. Background polling resumes according to the refresh settings when live sync stops. [#3459](https://github.com/jlcodes99/cockpit-tools/pull/3459)
+- **Trae CN and SOLO** account cards and tables show the total remaining credits for credit-based plans. [#3441](https://github.com/jlcodes99/cockpit-tools/pull/3441)
+
+### Fixed
+
+- **Claude Desktop** removes retired sign-in probe files and discards the Electron download archive once the login component is ready.
+- **WorkBuddy** updates the existing top-level login fields when switching accounts, so WorkBuddy 5.12.1 can load the correct workspaces and recent conversations. [#3482](https://github.com/jlcodes99/cockpit-tools/pull/3482)
+- **Claude Desktop on Windows** verifies and saves the outgoing account’s refreshed login in the background during a switch from the accounts page. [#3479](https://github.com/jlcodes99/cockpit-tools/pull/3479)
+- **Antigravity auto-switch** picks a replacement account whose quota is above the configured threshold, avoiding an immediate second switch at the threshold.
+- **Antigravity scheduled wakeups** show an accurate message and log a warning when the ACP capability check times out. [#3473](https://github.com/jlcodes99/cockpit-tools/issues/3473)
+- **The macOS quota menu** opens in other apps’ full-screen spaces. [#3470](https://github.com/jlcodes99/cockpit-tools/pull/3470)
+- **Codex Desktop on Windows** stages the required Visual C++ runtime DLLs for the packaged app’s launch helper so it can start on systems missing those DLLs. [#3466](https://github.com/jlcodes99/cockpit-tools/issues/3466)
+- **CodeBuddy CN** applies the selected account to VS Code and JetBrains immediately after confirmation and runs the billing probe in the background. [#3475](https://github.com/jlcodes99/cockpit-tools/pull/3475)
+- **Antigravity OAuth** prompts for a Google account email in the pending authorization form and its account note dialog. [#3468](https://github.com/jlcodes99/cockpit-tools/pull/3468)
+- **Sidebar** keeps the selected Codex icon and other theme-colored icons visible in dark mode. [#3467](https://github.com/jlcodes99/cockpit-tools/issues/3467)
+- **Codex API Service** ends the WebSocket turn with a quota error when the account that owns the conversation is out of quota and the conversation cannot be safely rebuilt. The error includes the reset time when known. [#3464](https://github.com/jlcodes99/cockpit-tools/pull/3464)
+- **Codex API Service** limits retries for large requests and tells users to compact the conversation or start a new one when the upstream rejects the request for its size. [#3462](https://github.com/jlcodes99/cockpit-tools/issues/3462)
+- **Codex Session Usage** matches gateway request performance to the effective session ID, so first-response latency and generation speed can appear for the correct turns. [#3461](https://github.com/jlcodes99/cockpit-tools/pull/3461)
+- **Usage charts** show a visible marker when the selected range contains a single data bucket. [#3457](https://github.com/jlcodes99/cockpit-tools/pull/3457)
+- **CodeBuddy session search** stays editable while a search is in progress. [#3456](https://github.com/jlcodes99/cockpit-tools/pull/3456)
+- **CodeBuddy, CodeBuddy CN, and WorkBuddy** show a copy error and a selectable full session ID when clipboard access fails. [#3476](https://github.com/jlcodes99/cockpit-tools/pull/3476)
+- **Antigravity Token Usage** refreshes after the usage folder changes and keeps results aligned with the latest filters when refreshes overlap. [#3453](https://github.com/jlcodes99/cockpit-tools/pull/3453)
+- **Confirmation dialogs** use the focused action when Enter is pressed. [#3452](https://github.com/jlcodes99/cockpit-tools/pull/3452)
+- **Antigravity Token Usage** shows a full year in the activity heatmap and keeps the date filter accessible when the selected day has no usage. [#3477](https://github.com/jlcodes99/cockpit-tools/pull/3477)
+- **Codex Desktop** shows native next-step predictions that you can accept with Tab on affected desktop builds. [#3438](https://github.com/jlcodes99/cockpit-tools/issues/3438)
+- **Codex reset cards** release the reserved credit when the service definitively rejects a redemption, show the rejection in reset history, and keep aligned card and detail placeholders while the confirmation dialog loads. [#3431](https://github.com/jlcodes99/cockpit-tools/pull/3431)
+- **Antigravity** ignores leading and trailing spaces in account searches and keeps token usage results and refresh status aligned with the selected time range. [#3429](https://github.com/jlcodes99/cockpit-tools/pull/3429)
+- **Antigravity** preserves verified loopback debugging options when Cockpit restarts the IDE or desktop client. [#3404](https://github.com/jlcodes99/cockpit-tools/pull/3404)
+- **WorkBuddy** explains why the encryption key could not be loaded and prompts users on unsupported 5.11 builds to upgrade to 5.12.0 or later. [#3372](https://github.com/jlcodes99/cockpit-tools/issues/3372)
+- **Antigravity IDE** reflects the selected account after switching and no longer shows the previous account as signed in. [#3081](https://github.com/jlcodes99/cockpit-tools/issues/3081)
+
+## [1.5.7] - 2026-12-03
+
+### Fixed
+
+- **Antigravity quota refresh** uses the previous API again. Manual, batch, and automatic refreshes work without installing `agy` and no longer trigger CLI update downloads. [#3449](https://github.com/jlcodes99/cockpit-tools/issues/3449)
+- **Antigravity on Windows** keeps wakeups and T3 Code connection checks from flashing console windows. Starting the desktop app after an account switch also uses the corrected Windows launch flags.
+- **Claude and Grok on Windows** open the selected CLI terminal without flashing a separate Command Prompt window first.
+- **Antigravity wakeups and T3 Code connection checks** no longer trigger Antigravity CLI self-updates.
+- **Antigravity** updates displayed quota when the desktop syncs it or a local quota window resets, without needing to reopen the page. [#3448](https://github.com/jlcodes99/cockpit-tools/pull/3448)
+- **T3 Code usage** shows totals and model details for the selected instance and date range. Day based filters keep the correct dates across daylight saving changes. [#3444](https://github.com/jlcodes99/cockpit-tools/pull/3444) · [#3446](https://github.com/jlcodes99/cockpit-tools/pull/3446)
+- **Log Viewer** keeps cleared lines out of view as new log entries arrive. [#3451](https://github.com/jlcodes99/cockpit-tools/pull/3451)
+- **WorkBuddy on Windows** can read directories through the Codex tool bridge with versioned installations. [#3433](https://github.com/jlcodes99/cockpit-tools/pull/3433)
+- **Keyboard navigation** returns focus to the filter button after a selection and lets users expand CodeBuddy and Trae credit details. [#3443](https://github.com/jlcodes99/cockpit-tools/pull/3443) · [#3440](https://github.com/jlcodes99/cockpit-tools/pull/3440)
+
+## [1.5.6] - 2026-12-03
+
+### Added
+
+- **Gemini desktop** is a macOS-only account platform using the official app icon, with its own account store, Gemini OAuth sign-in, native Gemini `GetUsageInfo` 5-hour/weekly usage limits and remaining AI credits, real macOS multi-`userAlias` account switching and launch, plus dashboard, floating card, tray, macOS native menu cards, account proxy, groups, auto-refresh, and recycle bin integration.
+- **Gemini desktop account notes** use the Antigravity editor with six fields, one-time codes, mail code lookup, and notes-only JSON import and export.
+- **Account proxy settings** cover 16 platforms in Proxy Management, plus Gemini desktop on macOS. ZCode and MiniMax Code support international accounts. Account card shortcuts select the corresponding account in Proxy Management, where you can edit its binding.
+- **Platform proxy settings** let Codex, Antigravity, Claude, Cursor, Devin, Kiro, and Zed each use their own proxy or inherit the default. The same settings are available in platform settings and Proxy Management.
+- **T3 Code** routes linked Antigravity providers through the bound Antigravity account's Cockpit-managed egress proxy without affecting unrelated providers or non-proxy environment entries. [#3410](https://github.com/jlcodes99/cockpit-tools/pull/3410)
+- **T3 Code Token Usage** adds an independent **Token Usage** tab on the T3 Code page that reads live multi-provider usage summaries via T3 Code's local `server.getUsageSummary` RPC with offline snapshot caching, range (`24h / 7d / 30d / 90d`), Cost/Tokens, provider, and `T3 Dir Only` source-scope filters, plus guidance when providers still need permission inside T3 Code.
+- **CLI automation** adds the `codebuddy_cn_cli` target to `cockpit-cli` (`account list`, `account quota`, and `account switch`) to query CodeBuddy CN credits and observed rate-limit resets or launch CodeBuddy Code CLI with the chosen account. [#3403](https://github.com/jlcodes99/cockpit-tools/pull/3403)
+- **Model providers** add Morse presets for Codex, Claude Code, and Claude Desktop. [#3409](https://github.com/jlcodes99/cockpit-tools/pull/3409)
+
+### Changed
+
+- **Antigravity quota refresh** queries the official `agy` CLI using the account credentials already saved in Cockpit. Previous quota stays visible when the CLI is missing or outdated, with a link to the official installation guide.
+- **Codex manual resets** show exactly which card will be used. The earliest-expiring available card is preselected, and a different card can be chosen before confirming. If the selected card becomes unavailable, choose a card and confirm again.
+- **Codex model providers** can share a Base URL. Each provider keeps its own Key and model settings, and account bindings follow the selected provider.
+- **Sign-in links** can be copied from the Devin authorization and Codex device authorization dialogs.
+
+- **Platform sign-in** uses the current MiniMax and Cursor polling protocols. Claude Code opens its official sign-in and reports the CLI status. Kiro offers a separate browser sign-in and import entry for external identity providers.
+
+- **Classic sidebar** shows up to six pinned platform entries. Drag entries in the continuous Platform Layout list to change their order and sidebar visibility.
+
+- **Token Usage visual refresh** updates Antigravity Token Usage and Codex Session Usage with a shared frameless monochrome-editorial visual system across light and dark themes (single-canvas whitespace hierarchy, monotone cubic spline curves without baseline overshoot, grayscale segmented share bars for token types and models, and hairline breakdown tables). Codex session usage is also reachable from the account overview. [#3418](https://github.com/jlcodes99/cockpit-tools/issues/3418)
+
+- **Proxy Management** is a shared sidebar page for proxy resources, Codex and Antigravity account bindings, platform rules, and the default proxy. The default proxy has a compact form and can be limited to selected platforms.
+- **Antigravity desktop** launches with managed account proxies configured for both the Electron interface and background requests, using the same SOCKS5 and HTTP CONNECT setup as Codex.
+- **Antigravity quota refresh** uses the proxy saved for each account, including for token renewal during refresh. A saved change takes effect on the next refresh.
+- **Antigravity** places the account proxy control next to Notes in both card and list views, matching Codex.
+- **Narrow windows** keep key account actions, filters, and usage controls visible. Secondary actions move into menus and usage summaries retain the total and a direct path to details.
+- **Proxy picker** simplifies the shared Codex and Antigravity account proxy selector to **Group + Node/member** by default while keeping secondary selectors accessible under a keyboard-operable **Advanced policies** disclosure. [#3411](https://github.com/jlcodes99/cockpit-tools/pull/3411)
+- **WorkBuddy and CodeBuddy CN** add an in-app confirmation dialog before one-way account sync (showing source → target, defaulting focus to Cancel, and supporting Escape). [#3402](https://github.com/jlcodes99/cockpit-tools/pull/3402)
+- **Antigravity quota views** sync observed CDP quota updates back to Cockpit without extra background polling and locally restore expired reset windows across cards, sorting, tray, macOS menu bar, and auto-switch checks while respecting active exhausted weekly caps, disabled/forbidden accounts, and stale snapshots. [#3387](https://github.com/jlcodes99/cockpit-tools/issues/3387) · [#3388](https://github.com/jlcodes99/cockpit-tools/pull/3388)
+- **Antigravity token cost estimates** update reference API rates for Claude 5.5, Gemini 4 (Argon, Carbon, Neon, Hydrogen, Orchestrator), Gemini 3.8 Flash, and GPT-OSS 120B, separating Gemini 4 Neon and Hydrogen standard rates. [#3407](https://github.com/jlcodes99/cockpit-tools/issues/3407) · [#3384](https://github.com/jlcodes99/cockpit-tools/pull/3384) · [#3408](https://github.com/jlcodes99/cockpit-tools/pull/3408)
+- **Trae accounts** show remaining credits directly in account cards and tables for credit-based plans. [#3389](https://github.com/jlcodes99/cockpit-tools/issues/3389)
+- **Antigravity Common Settings** uses compact gray controls below the account toolbar.
+
+### Fixed
+
+- **Codex API Service** continues long WebSocket conversations on an eligible backup account when the current account runs out of quota before generation and the full history can be safely rebuilt. Incremental continuations preserve late `exec` completion notices interleaved with subtask messages and other tool results. If no eligible account remains, Codex ends the turn and shows the known reset time. [#3430](https://github.com/jlcodes99/cockpit-tools/pull/3430) · [#3381](https://github.com/jlcodes99/cockpit-tools/pull/3381)
+- **Antigravity bulk actions** apply only to selected accounts that match the current filters and still support selection across pages. [#3429](https://github.com/jlcodes99/cockpit-tools/pull/3429)
+- **Antigravity account proxies** can return to the platform proxy while the proxy catalog is loading or unavailable. [#3432](https://github.com/jlcodes99/cockpit-tools/pull/3432)
+- **Codex on Windows** removes the managed proxy from cancelled desktop launches for default and additional instances, preserving other `.env` settings. [#3435](https://github.com/jlcodes99/cockpit-tools/pull/3435)
+- **WorkBuddy** reports credit refresh failures and keeps the last successful balance visible. When WorkBuddy confirms that an account's credentials are no longer usable, the account offers reauthorization and stops retrying those credentials in the background.
+- **Network settings** shows the default WebSocket port without extra braces.
+- **Antigravity session usage** keeps actual CLI usage and turn details in combined reports and excludes summaries that belong only to the other client from single-directory reports. [#3419](https://github.com/jlcodes99/cockpit-tools/issues/3419)
+- **Windows Codex proxy settings** update the affected profiles’ `.env` when an independent proxy is removed. The change takes effect the next time the user opens Codex. [#3420](https://github.com/jlcodes99/cockpit-tools/issues/3420)
+- **Codex manual resets** use the earliest-expiring available credit first and keep the same credit when retrying a redemption. [#3425](https://github.com/jlcodes99/cockpit-tools/issues/3425) · [#3426](https://github.com/jlcodes99/cockpit-tools/pull/3426)
+- **Codex API Service** can try another eligible account after an overload follows an empty handshake containing only settings and zero usage. [#3415](https://github.com/jlcodes99/cockpit-tools/pull/3415)
+- **Windows startup minimization** hides the main window when it can be restored from the tray. [#3422](https://github.com/jlcodes99/cockpit-tools/issues/3422)
+
+- **Windows Codex Desktop** reapplies the selected proxy after `.env` changes, preserves unrelated entries (including Windows paths), and supports more than 128 accounts per profile. Exit country checks track the selected account and route, and unreadable settings can be backed up and reset from Proxy Management.
+
+- **Account toolbars** move secondary actions into More as space runs out, keep filters and sorting visible, and use consistent gray secondary controls across platforms. T3 Code’s Common Settings sits in the toolbar.
+- **Quota and usage controls** use compact gray selectors, keep filters visible as they wrap, and group quota-history dates and controls. Account selectors in Antigravity and Cursor quota history show each account’s plan. Instance, provider, and log tools use the available space more effectively.
+
+- **Devin sign-in** uses the authorization code shown on the official sign-in page to add an account.
+- **Antigravity account cards** show details, tags, export, and recycle bin actions directly in a right-aligned row beneath the switch time.
+- **Codex account cards** keep the switch time and speed selector on the same row. Failed Antigravity and Codex wakeup tasks open an alert with the task and error details.
+- **Codex API Service** tries all eligible accounts for the requested model when upstream reports model capacity and the request can be safely replayed. The retry account limit does not cap this failover.
+- **Codex API Service** cools down accounts whose image quota is confirmed exhausted and skips them. Image requests rejected before generation by model capacity or short-term rate limits can try all eligible backup accounts. Once generation starts, the request is never replayed.
+- **Codex API Service** syncs the saved speed tier to `~/.codex/config.toml` when the service manages the default Codex configuration. [#3394](https://github.com/jlcodes99/cockpit-tools/issues/3394)
+- **Codex Desktop** uses fixed review budgets for any locally configured Guardian budget group that fails validation when switching accounts and starting the client. It checks the repaired configuration before reopening the conversation and keeps Guardian review enabled as configured.
+- **Codex startup** no longer scans old `.jsonl` session logs, reducing memory and disk usage for large histories. SQLite history compatibility migration continues from its saved progress. [#3395](https://github.com/jlcodes99/cockpit-tools/issues/3395)
+- **Proxy subscription import** serializes `ImportPreview` fields in `camelCase` so imported nodes display properly and the Import button becomes enabled. [#3396](https://github.com/jlcodes99/cockpit-tools/issues/3396) · [#3397](https://github.com/jlcodes99/cockpit-tools/pull/3397)
+- **Antigravity auto-switch, account storage, and token usage** eliminates threshold-boundary ping-pong switching, prevents stale fallback quota snapshots from driving auto-switch or local reset restoration, merges async account write-backs under lock so concurrent updates are not overwritten, fixes a UTF-8 slicing panic on non-ASCII workspace paths, and preserves session-level step counts when filtering usage. [#3408](https://github.com/jlcodes99/cockpit-tools/pull/3408)
+- **Antigravity standalone wakeup sessions** isolate `GEMINI_HOME` alongside `--gemini_dir` and clear inherited GCP project environment variables (`GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_QUOTA_PROJECT`, `AGY_ACP_CCPA_PROJECT`) for each standalone Language Server session. [#3351](https://github.com/jlcodes99/cockpit-tools/issues/3351)
+- **WorkBuddy switching and multi-instance management** scopes session and workspace remapping to the source account, clears orphan `space_id` references so moved conversations stay visible in WorkBuddy 5.12+, and isolates explicit `--user-data-dir` processes during launch, detection, and closing without affecting unrelated multi-instance windows or single-instance manual launches. [#3386](https://github.com/jlcodes99/cockpit-tools/pull/3386)
+- **T3 Code** collects Codex API Service gateway quota when the built-in Codex provider inherits the default `~/.codex` home, resolves Antigravity `Orchestrator` models (`Neon`, `Carbon`, `Argon`, and planner labels) to their quota pools, and reports Antigravity first-response timing and token speeds on short replies and fast streams. [#3391](https://github.com/jlcodes99/cockpit-tools/pull/3391) · [#3406](https://github.com/jlcodes99/cockpit-tools/pull/3406)
+- **CodeBuddy 5.0** keeps the conversation list in sync with the local history shared during an account switch. [#3412](https://github.com/jlcodes99/cockpit-tools/pull/3412)
+- **Account lists** can reopen an existing SQLite index when its schema version is missing, preserving saved accounts and migration progress.
+
 ## [1.5.5] - 2026-11-30
 
 ### Fork integration

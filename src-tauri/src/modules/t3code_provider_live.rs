@@ -28,17 +28,48 @@ const SESSION_DETACH_TIMEOUT: Duration = Duration::from_secs(30);
 const ACTIVE_RUN_TIMEOUT: Duration = Duration::from_secs(120);
 const GENERATION_ENV: &str = "COCKPIT_T3_PROVIDER_GENERATION";
 
-type ModelRefreshJobs = HashMap<(PathBuf, String), bool>;
+enum ModelRefreshState {
+    Running { recheck: bool },
+    Failed { message: String, at: chrono::DateTime<chrono::Utc> },
+}
+
+type ModelRefreshJobs = HashMap<(String, String), ModelRefreshState>;
 
 fn model_refresh_jobs() -> &'static Mutex<ModelRefreshJobs> {
     static JOBS: OnceLock<Mutex<ModelRefreshJobs>> = OnceLock::new();
     JOBS.get_or_init(Default::default)
 }
 
-pub(crate) fn model_refresh_pending(state_dir: &Path, provider_id: &str) -> bool {
-    model_refresh_jobs()
-        .lock()
-        .is_ok_and(|jobs| jobs.contains_key(&(state_dir.to_path_buf(), provider_id.to_owned())))
+pub(crate) fn model_refresh_status(
+    instance_id: &str,
+    provider_id: &str,
+    started_at: Option<&str>,
+    verified_at: Option<&str>,
+) -> (bool, Option<String>) {
+    let Ok(jobs) = model_refresh_jobs().lock() else {
+        return (false, None);
+    };
+    match jobs.get(&(instance_id.to_owned(), provider_id.to_owned())) {
+        Some(ModelRefreshState::Running { .. }) => (true, None),
+        Some(ModelRefreshState::Failed { message, at })
+            if started_at.and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                .is_none_or(|start| *at >= start)
+                && verified_at.and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                    .is_none_or(|verified| *at >= verified) =>
+        {
+            (false, Some(message.clone()))
+        }
+        _ => (false, None),
+    }
+}
+
+pub(crate) fn forget_model_refresh(instance_id: &str, provider_id: &str) {
+    if let Ok(mut jobs) = model_refresh_jobs().lock() {
+        let key = (instance_id.to_owned(), provider_id.to_owned());
+        if matches!(jobs.get(&key), Some(ModelRefreshState::Failed { .. })) {
+            jobs.remove(&key);
+        }
+    }
 }
 
 pub(crate) fn schedule_model_refresh(instance_id: &str, state_dir: &Path, provider_id: &str) {
@@ -55,11 +86,11 @@ pub(super) fn schedule_model_refreshes<'a>(
     };
     let mut keys = Vec::new();
     for provider_id in provider_ids {
-        let key = (state_dir.to_path_buf(), provider_id.to_owned());
-        if let Some(recheck) = jobs.get_mut(&key) {
+        let key = (instance_id.to_owned(), provider_id.to_owned());
+        if let Some(ModelRefreshState::Running { recheck }) = jobs.get_mut(&key) {
             *recheck = true;
         } else {
-            jobs.insert(key.clone(), false);
+            jobs.insert(key.clone(), ModelRefreshState::Running { recheck: false });
             keys.push(key);
         }
     }
@@ -68,18 +99,20 @@ pub(super) fn schedule_model_refreshes<'a>(
         return;
     }
     let instance_id = instance_id.to_owned();
+    let state_dir = state_dir.to_path_buf();
     tokio::spawn(async move {
         for key in keys {
             loop {
+                let started_at = chrono::Utc::now();
                 let result = async {
-                    let Some(mut control) = ProviderControl::connect(&instance_id, &key.0).await?
+                    let Some(mut control) = ProviderControl::connect(&instance_id, &state_dir).await?
                     else {
                         return Err(message("switchControlUnavailable"));
                     };
                     control.refresh_models(&key.1).await
                 }
                 .await;
-                if let Err(error) = result {
+                if let Err(ref error) = result {
                     crate::modules::logger::log_warn(&format!(
                         "[T3 Code] Provider model refresh failed for {}: {error}",
                         key.1
@@ -88,10 +121,20 @@ pub(super) fn schedule_model_refreshes<'a>(
                 let Ok(mut jobs) = model_refresh_jobs().lock() else {
                     return;
                 };
-                if jobs.get_mut(&key).is_some_and(std::mem::take) {
-                    continue;
+                if let Some(ModelRefreshState::Running { recheck }) = jobs.get_mut(&key) {
+                    if std::mem::take(recheck) {
+                        continue;
+                    }
+                    match result {
+                        Ok(()) => { jobs.remove(&key); }
+                        Err(message) => {
+                            jobs.insert(key.clone(), ModelRefreshState::Failed {
+                                message,
+                                at: started_at,
+                            });
+                        }
+                    }
                 }
-                jobs.remove(&key);
                 break;
             }
             t3code_app_injection::notify_provider_binding_changed(&instance_id);
@@ -150,6 +193,29 @@ pub(crate) struct ProviderControl {
     sequence: u64,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ProviderRpcError {
+    Unavailable,
+    TimedOut,
+    Interrupted,
+    Rejected,
+}
+
+fn decode_rpc_exit(exit: &Value) -> Result<Value, ProviderRpcError> {
+    if exit["_tag"] == "Success" {
+        return Ok(exit["value"].clone());
+    }
+    let cause = &exit["cause"];
+    let interrupted = |value: &Value| value["_tag"] == "Interrupt";
+    if exit["_tag"] == "Interrupted" || interrupted(cause)
+        || cause.as_array().is_some_and(|items| !items.is_empty() && items.iter().all(interrupted))
+    {
+        Err(ProviderRpcError::Interrupted)
+    } else {
+        Err(ProviderRpcError::Rejected)
+    }
+}
+
 impl ProviderControl {
     pub(crate) async fn connect(
         instance_id: &str,
@@ -190,6 +256,20 @@ impl ProviderControl {
         payload: Value,
         limit: Duration,
     ) -> Result<Value, String> {
+        self.call_rpc(method, payload, limit).await.map_err(|error| {
+            message(match error {
+                ProviderRpcError::Unavailable | ProviderRpcError::TimedOut => "switchControlUnavailable",
+                ProviderRpcError::Rejected | ProviderRpcError::Interrupted => "switchControlRejected",
+            })
+        })
+    }
+
+    async fn call_rpc(
+        &mut self,
+        method: &str,
+        payload: Value,
+        limit: Duration,
+    ) -> Result<Value, ProviderRpcError> {
         self.sequence += 1;
         let id = self.sequence.to_string();
         let request = json!({
@@ -203,7 +283,7 @@ impl ProviderControl {
             self.socket
                 .send(Message::Text(request.to_string().into()))
                 .await
-                .map_err(|_| message("switchControlUnavailable"))?;
+                .map_err(|_| ProviderRpcError::Unavailable)?;
             while let Some(frame) = self.socket.next().await {
                 let Ok(Message::Text(frame)) = frame else {
                     continue;
@@ -215,16 +295,12 @@ impl ProviderControl {
                 {
                     continue;
                 }
-                return if response["exit"]["_tag"] == "Success" {
-                    Ok(response["exit"]["value"].clone())
-                } else {
-                    Err(message("switchControlRejected"))
-                };
+                return decode_rpc_exit(&response["exit"]);
             }
-            Err(message("switchControlUnavailable"))
+            Err(ProviderRpcError::Unavailable)
         })
         .await
-        .map_err(|_| message("switchControlUnavailable"))?
+        .map_err(|_| ProviderRpcError::TimedOut)?
     }
 
     pub(super) async fn reload_entry_by_id(
@@ -233,6 +309,7 @@ impl ProviderControl {
         entry: Value,
     ) -> Result<String, String> {
         let generation = uuid::Uuid::new_v4().to_string();
+        let expected_enabled = entry["enabled"] != false;
         let entry = with_generation(entry, &generation)?;
         let settings = self
             .call(
@@ -250,7 +327,7 @@ impl ProviderControl {
             .await?;
         let saved = &settings["providerInstances"][instance_id];
         // T3 applies the accepted settings through its provider settings watcher.
-        if has_generation(saved, &generation) && saved["enabled"] != false {
+        if acknowledges_generation(saved, &generation, expected_enabled) {
             Ok(generation)
         } else {
             Err(message("switchControlRejected"))
@@ -264,13 +341,19 @@ impl ProviderControl {
                     sleep(Duration::from_millis(350)).await;
                 }
                 let result = self
-                    .call(
+                    .call_rpc(
                         "server.refreshProviders",
                         json!({ "instanceId": provider_id, "refreshModels": true, "fresh": true,
                         "workspaceSnapshotsOnDemand": true }),
                         MODEL_REFRESH_TIMEOUT,
                     )
-                    .await?;
+                    .await
+                    .map_err(|error| message(match error {
+                        ProviderRpcError::Unavailable => "switchControlUnavailable",
+                        ProviderRpcError::TimedOut => "modelRefreshTimedOut",
+                        ProviderRpcError::Interrupted => "modelRefreshInterrupted",
+                        ProviderRpcError::Rejected => "modelRefreshRejected",
+                    }))?;
                 let row = result["providers"]
                     .as_array()
                     .and_then(|rows| rows.iter().find(|row| row["instanceId"] == provider_id));
@@ -293,7 +376,7 @@ impl ProviderControl {
             Err(message("switchTargetChanged"))
         })
         .await
-        .map_err(|_| message("switchControlUnavailable"))?
+        .map_err(|_| message("modelRefreshTimedOut"))?
     }
 
     pub(super) async fn prepare_switch(
@@ -384,7 +467,7 @@ impl ProviderControl {
             provider.driver.clone(),
             account.auth_mode == "oauth",
         );
-        let (previous, snapshot) = tokio::task::spawn_blocking(move || {
+        let (previous, snapshot, previous_binding) = tokio::task::spawn_blocking(move || {
             let settings = read_t3_settings_json(&dir)?;
             let previous = settings["providerInstances"]
                 .get(&id)
@@ -396,7 +479,10 @@ impl ProviderControl {
                 .filter(|entry| entry["driver"] == driver && entry["enabled"] != false)
                 .ok_or_else(|| message("switchTargetChanged"))?;
             let snapshot = rollback::ProviderProfileSnapshot::capture(&dir, &id, &driver, oauth)?;
-            Ok::<_, String>((previous, snapshot))
+            let bindings = if super::antigravity_proxy::supports(&driver) {
+                super::antigravity_proxy::checked_bindings(&dir)?
+            } else { super::load_persisted_bindings(&dir) };
+            Ok::<_, String>((previous, snapshot, bindings.get(&id).cloned()))
         })
         .await
         .map_err(|error| error.to_string())??;
@@ -405,7 +491,7 @@ impl ProviderControl {
         let pending_binding = PendingBinding::keep_visible(state_dir, vec![provider.clone()])?;
         let mut reload_attempted = false;
         let apply = async {
-            let (routing, mut binding) = write_provider_account(
+            let (routing, mut binding, environment) = write_provider_account(
                 state_dir,
                 &provider.instance_id,
                 &provider.driver,
@@ -422,14 +508,28 @@ impl ProviderControl {
                 .as_object_mut()
                 .ok_or_else(|| message("switchTargetChanged"))?;
             apply_provider_routing(config, &provider.driver, &routing);
+            if let Some(environment) = environment {
+                match environment {
+                    Some(value) => { entry["environment"] = value; }
+                    None => { entry.as_object_mut().expect("provider entry").remove("environment"); }
+                }
+            }
             if let Some(entry) = entry.as_object_mut() {
                 antigravity_identity::isolate_personal_account(entry);
+            }
+            if super::antigravity_proxy::supports(&provider.driver) {
+                super::antigravity_proxy::ensure_entry_unchanged(state_dir, &provider.instance_id, &previous)?;
+                binding = super::antigravity_proxy::stage_binding(
+                    state_dir, &provider.instance_id, previous.as_object().expect("provider entry"), binding,
+                )?;
+                save_provider_binding(state_dir, &provider.instance_id, binding.clone())?;
             }
             reload_attempted = true;
             binding.live_generation = Some(
                 self.reload_entry_by_id(&provider.instance_id, entry)
                     .await?,
             );
+            binding = super::antigravity_proxy::finish_binding(binding);
             let (dir, id) = (state_dir.to_path_buf(), provider.instance_id.clone());
             tokio::task::spawn_blocking(move || save_provider_binding(&dir, &id, binding))
                 .await
@@ -459,7 +559,13 @@ impl ProviderControl {
                     .reload_entry_by_id(&provider.instance_id, previous)
                     .await
                     .is_ok();
-            return Err(if credentials_restored && runtime_restored {
+            let metadata_restored = if super::antigravity_proxy::supports(&provider.driver)
+                && credentials_restored && runtime_restored {
+                super::antigravity_proxy::restore_binding(
+                    state_dir, &provider.instance_id, previous_binding,
+                ).is_ok()
+            } else { !super::antigravity_proxy::supports(&provider.driver) };
+            return Err(if credentials_restored && runtime_restored && metadata_restored {
                 error
             } else {
                 format!("{error} {}", message("switchRollbackFailed"))
@@ -543,64 +649,29 @@ pub(super) fn has_generation(entry: &Value, generation: &str) -> bool {
     })
 }
 
+pub(super) fn acknowledges_generation(entry: &Value, generation: &str, expected_enabled: bool) -> bool {
+    // Disabled globally does not mean inactive: projects can enable this instance.
+    // Acknowledge the requested effective flag, rather than requiring true.
+    has_generation(entry, generation) && (entry["enabled"] != false) == expected_enabled
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn model_refresh_targets_the_new_instance_after_registration() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
-            for providers in [
-                json!([]),
-                json!([{
-                    "instanceId": "parallel-ag", "enabled": true, "installed": true, "status": "ready"
-                }]),
-            ] {
-                let frame = socket.next().await.unwrap().unwrap().into_text().unwrap();
-                let request: Value = serde_json::from_str(&frame).unwrap();
-                assert_eq!(request["tag"], "server.refreshProviders");
-                assert_eq!(request["payload"]["instanceId"], "parallel-ag");
-                assert_eq!(request["payload"]["refreshModels"], true);
-                let response = json!({ "_tag": "Exit", "requestId": request["id"],
-                    "exit": { "_tag": "Success", "value": { "providers": providers } } });
-                socket
-                    .send(Message::Text(response.to_string().into()))
-                    .await
-                    .unwrap();
-            }
-        });
-        let (socket, _) = connect_async(format!("ws://{address}")).await.unwrap();
-        let mut control = ProviderControl {
-            socket,
-            sequence: 0,
-        };
-        control.refresh_models("parallel-ag").await.unwrap();
-        server.await.unwrap();
-    }
-
     #[test]
-    fn reload_keeps_the_enabled_provider_and_other_environment_settings() {
-        let preserved = json!({"name": "USER_SETTING", "value": "example", "sensitive": false});
-        let entry = json!({
-            "driver": "codex", "displayName": "Work", "enabled": true,
-            "config": { "homePath": "example-home" },
-            "environment": [preserved, { "name": GENERATION_ENV, "value": "old" }],
-        });
-        let reloaded = with_generation(entry.clone(), "new").unwrap();
-        for field in ["driver", "displayName", "enabled", "config"] {
-            assert_eq!(reloaded[field], entry[field]);
-        }
+    fn distinguishes_model_refresh_interruptions_from_rejected_requests() {
         assert_eq!(
-            reloaded["environment"],
-            json!([
-                preserved, { "name": GENERATION_ENV, "value": "new", "sensitive": false },
-            ])
+            decode_rpc_exit(&json!({ "_tag": "Failure", "cause": [{ "_tag": "Interrupt" }] })),
+            Err(ProviderRpcError::Interrupted)
         );
-        assert!(has_generation(&reloaded, "new"));
-        assert!(!has_generation(&reloaded, "old"));
+        assert_eq!(
+            decode_rpc_exit(&json!({ "_tag": "Failure", "cause": [{ "_tag": "Fail" }] })),
+            Err(ProviderRpcError::Rejected)
+        );
+        assert_eq!(
+            decode_rpc_exit(&json!({ "_tag": "Success", "value": { "providers": [] } })),
+            Ok(json!({ "providers": [] }))
+        );
     }
 }

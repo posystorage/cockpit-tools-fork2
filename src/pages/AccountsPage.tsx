@@ -1,4 +1,9 @@
+import { browserErrorKey } from '../services/authorizationBrowserService';
+import { openProxyManagement } from '../utils/proxyManagementNavigation'
+import { ResponsiveDisclosure } from '../components/ResponsiveDisclosure';
+import { containsWithScrollbar } from '../utils/scrollbarContainment';
 import { useDurableUiSetting } from '../hooks/useDurableUiSetting';
+import { formatAntigravityAutoSwitchQuotaReason } from '../utils/antigravitySwitchHistory';
 import { useLocalHistory, type LocalHistoryRead } from '../hooks/useLocalHistory';
 import { useAccountsOverviewFilterState } from '../hooks/useAccountsOverviewFilterState'
 import { useAccountFormLoad } from '../hooks/useAccountFormLoad'
@@ -31,18 +36,20 @@ import { useTranslation } from 'react-i18next'
 import { AccountLastUsed } from '../components/AccountLastUsed'
 import { AntigravityLaunchDialog } from '../components/AntigravityLaunchDialog'
 import { AntigravityAccountProxyButton } from '../components/antigravity/AntigravityAccountProxyButton'
-import { AntigravityProxyAccountDialog } from '../components/antigravity/AntigravityProxyAccountDialog'
 import { useAntigravityProxyStore } from '../stores/useAntigravityProxyStore'
 import { setAntigravityRuntimeTarget, type AntigravityLaunchClient, type AntigravityRuntimeTarget } from '../utils/antigravityRuntimeTarget'
 import { useAccountStore } from '../stores/useAccountStore'
 import * as accountService from '../services/accountService'
+import { AntigravityPostSwitchLaunchError } from '../utils/antigravitySwitchError'
 import { Account } from '../types/account'
 import { Page } from '../types/navigation'
 import {
+  getAntigravityQuotaRefreshError,
   getAntigravityTierBadge,
 } from '../utils/account'
 import { formatGoogleValidationUrl } from '../utils/googleValidationUrl'
 import { listen, UnlistenFn } from '@tauri-apps/api/event'
+import { subscribeTauriEvent } from '../utils/tauriEventListener'
 import { invoke } from '@tauri-apps/api/core'
 import { open as openFileDialog } from '@tauri-apps/plugin-dialog'
 import { useModalErrorState } from '../components/ModalErrorMessage'
@@ -51,18 +58,18 @@ import { useMfaCountdown } from '../hooks/useMfaCountdown'
 import { useEnterConfirm } from '../hooks/useEnterConfirm'
 import { AntigravityGcpTosBadge } from '../components/AntigravityGcpTosBadge'
 import { AntigravityQuotaSection } from '../components/AntigravityQuotaSection'
+import { AntigravityCompactQuotas } from '../components/antigravity/AntigravityCompactQuotas'
+import { AntigravityQuotaStatusNotice } from '../components/antigravity/AntigravityQuotaStatusNotice'
+import { buildAntigravityCompactQuotas } from '../presentation/antigravityCompactQuota'
 import { useAntigravityRecycleJob } from '../hooks/useAntigravityRecycleJob'
-import { isAntigravityDeletionRefresh } from '../utils/accountSyncEvents'
+import { emitAccountsChanged, isAntigravityDeletionRefresh } from '../utils/accountSyncEvents'
 import {
   assignAccountsToPlatformGroup,
 } from '../services/platformGroupService'
 import { usePlatformAccountGroups } from '../hooks/usePlatformAccountGroups'
 import {
-  GroupSettings,
   DisplayGroup,
   getDisplayGroups,
-  calculateOverallQuota,
-  calculateGroupQuota,
   updateGroupOrder
 } from '../services/groupService'
 import { openUrl } from '@tauri-apps/plugin-opener'
@@ -78,6 +85,7 @@ import {
   normalizeAntigravitySortBy,
   normalizeAntigravitySortDirection,
 } from '../utils/antigravityAccountSort'
+import { scheduleNextAntigravityQuotaReset } from '../utils/antigravityQuotaReset'
 import {
   mergeIdListsPreferExisting,
   subscribeUserMemory,
@@ -135,7 +143,7 @@ import {
   parseMfaCredentialInput,
   type MfaRecord,
 } from '../utils/mfaVault'
-import { findFirstMailVerificationCode } from '../utils/mailVerificationCode'
+import { useAccountNoteMailPreview } from '../hooks/useAccountNoteMailPreview'
 import { AccountsOverviewView } from "./AccountsOverviewView";
 import { getLocalOffsetMinutes } from '../utils/localTimeZone';
 import {
@@ -167,7 +175,6 @@ import {
   writeAntigravityCustomSortOrder,
   type AccountsFilterType,
   type AntigravityAccountNoteFormState,
-  type AntigravityAccountNoteMailPreviewState,
   type ExtensionImportProgressPayload,
   type VerificationHistoryBatch,
   type ViewMode,
@@ -198,13 +205,17 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
     fetchCurrentAccount,
     refreshQuota,
     refreshAllQuotas,
-    startOAuthLogin,
-    switchAccount,
+    switchAccountFromDialog,
     updateAccountTags,
     updateAccountNotes
   } = useAccountStore()
   const proxyAccountIds = accounts.map((account) => account.id).sort().join(',')
   useEffect(() => { void useAntigravityProxyStore.getState().reload() }, [proxyAccountIds])
+  const [quotaResetTick, setQuotaResetTick] = useState(0)
+  useEffect(
+    () => scheduleNextAntigravityQuotaReset(accounts, () => setQuotaResetTick((tick) => tick + 1)),
+    [accounts, quotaResetTick],
+  )
   const currentAccount = currentAccountsByTarget[antigravityRuntimeTarget] ?? null
 
   // ─── 验证状态标记 ────────────────────────────────────────────────────
@@ -377,7 +388,7 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
     setFilterTypes([])
   }, [])
 
-  const [selected, setSelected] = useState<Set<string>>(new Set())
+  const [selectedIds, setSelected] = useState<Set<string>>(new Set())
   const [showAddModal, setShowAddModal] = useState(false)
   const [addTab, setAddTab] = useState<'oauth' | 'token' | 'import'>('oauth')
   const [refreshing, setRefreshing] = useState<Set<string>>(new Set())
@@ -387,7 +398,7 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
   const [launchAccountId, setLaunchAccountId] = useState<string | null>(null)
   const [importing, setImporting] = useState(false)
   const [refreshWarnings, setRefreshWarnings] = useState<
-    Record<string, { kind: 'auth' | 'error'; message: string }>
+    Record<string, { kind: 'auth' | 'error'; lastUpdated?: number }>
   >({})
   const [refreshResult, setRefreshResult] = useState<Record<string, 'success' | 'error'>>({})
   const [message, setMessage] = useState<{
@@ -407,11 +418,6 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
   } = useLocalHistory(accountService.loadAntigravitySwitchHistory, undefined, undefined, showSwitchHistoryModal)
   const [antigravitySeamlessSwitchUnlocked, setAntigravitySeamlessSwitchUnlocked] = useState(
     isAntigravitySeamlessSwitchFeatureUnlocked,
-  )
-  const [proxyDialogAccountId, setProxyDialogAccountId] = useState<string | null>(null)
-  const proxyDialogAccount = useMemo(
-    () => (proxyDialogAccountId ? accounts.find((account) => account.id === proxyDialogAccountId) ?? null : null),
-    [accounts, proxyDialogAccountId],
   )
   const exportModal = useExportJsonModal({
     exportFilePrefix: 'accounts_export',
@@ -501,11 +507,13 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
   const [savedMfaRecords, setSavedMfaRecords] = useState<MfaRecord[]>([])
   useEffect(() => subscribeMfaVault(() => setSavedMfaRecords(loadSavedMfaRecords())), [])
   const [accountNoteMfaPickerOpen, setAccountNoteMfaPickerOpen] = useState(false)
-  const [accountNoteMailPreview, setAccountNoteMailPreview] = useState<AntigravityAccountNoteMailPreviewState | null>(null)
-  const [accountNoteMailPreviewLoading, setAccountNoteMailPreviewLoading] = useState(false)
-  const [accountNoteMailPreviewError, setAccountNoteMailPreviewError] = useState<string | null>(null)
-  const accountNoteMailPreviewSeqRef = useRef(0)
-  const accountNoteMailPreviewSnapshotRef = useRef<{ mailUrl: string; code: string } | null>(null)
+  const {
+    accountNoteMailPreview,
+    accountNoteMailPreviewError,
+    accountNoteMailPreviewLoading,
+    resetAccountNoteMailPreview,
+    fetchAccountNoteMailPreviewForUrl,
+  } = useAccountNoteMailPreview()
   const {
     message: accountNoteError,
     scrollKey: accountNoteErrorScrollKey,
@@ -533,59 +541,6 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
     setAddStatus('idle')
     setAddMessage('')
   }, [setAccountNoteError])
-
-  const resetAccountNoteMailPreview = useCallback(() => {
-    accountNoteMailPreviewSeqRef.current += 1
-    accountNoteMailPreviewSnapshotRef.current = null
-    setAccountNoteMailPreview(null)
-    setAccountNoteMailPreviewError(null)
-    setAccountNoteMailPreviewLoading(false)
-  }, [])
-
-  const fetchAccountNoteMailPreviewForUrl = useCallback(async (rawUrl: string) => {
-    const mailUrl = rawUrl.trim()
-    accountNoteMailPreviewSeqRef.current += 1
-    const requestSeq = accountNoteMailPreviewSeqRef.current
-    setAccountNoteMailPreview(null)
-    setAccountNoteMailPreviewError(null)
-    if (!mailUrl) {
-      accountNoteMailPreviewSnapshotRef.current = null
-      setAccountNoteMailPreviewLoading(false)
-      return
-    }
-    setAccountNoteMailPreviewLoading(true)
-    try {
-      const response = await accountService.fetchAccountNoteMailUrl(mailUrl)
-      if (accountNoteMailPreviewSeqRef.current !== requestSeq) return
-      const preview = findFirstMailVerificationCode(response.body)
-      if (!preview) {
-        setAccountNoteMailPreviewError(t('accounts.accountNote.mailPreviewNoCode', '未匹配到连续 6 位验证码'))
-        return
-      }
-      const previous = accountNoteMailPreviewSnapshotRef.current
-      const status = previous?.mailUrl === mailUrl
-        ? previous.code === preview.code ? 'unchanged' : 'changed'
-        : 'initial'
-      accountNoteMailPreviewSnapshotRef.current = { mailUrl, code: preview.code }
-      setAccountNoteMailPreview({ ...preview, fetchedAt: Date.now(), truncated: response.truncated, status })
-    } catch (error) {
-      if (accountNoteMailPreviewSeqRef.current !== requestSeq) return
-      const rawError = String(error).replace(/^Error:\s*/, '')
-      const httpError = rawError.match(/^MAIL_PREVIEW_HTTP_FAILED:(\d+)$/)
-      const detail = rawError === 'MAIL_URL_EMPTY'
-        ? t('accounts.accountNote.mailPreviewUrlRequired', '请输入邮件地址')
-        : rawError === 'MAIL_URL_INVALID'
-          ? t('accounts.accountNote.mailPreviewUrlInvalid', '邮件地址格式无效，请输入完整的 http:// 或 https:// 地址')
-          : rawError === 'MAIL_URL_UNSUPPORTED_SCHEME'
-            ? t('accounts.accountNote.mailPreviewUnsupportedProtocol', '邮件地址仅支持 http 或 https 协议')
-            : httpError
-              ? t('accounts.accountNote.mailPreviewHttpFailed', { defaultValue: '邮件地址请求失败：HTTP {{status}}', status: httpError[1] })
-              : rawError.replace(/^MAIL_PREVIEW_[A-Z_]+:\s*/, '')
-      setAccountNoteMailPreviewError(t('accounts.accountNote.mailPreviewFetchFailed', { defaultValue: '读取邮件失败：{{error}}', error: detail }))
-    } finally {
-      if (accountNoteMailPreviewSeqRef.current === requestSeq) setAccountNoteMailPreviewLoading(false)
-    }
-  }, [t])
 
   const mfaTimeRemaining = useMfaCountdown(
     Boolean(editingAccountNoteAccount || oauthAccountNoteMode) &&
@@ -703,7 +658,7 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
   const showAddModalRef = useRef(showAddModal)
   const addTabRef = useRef(addTab)
   const oauthUrlRef = useRef(oauthUrl)
-  const addStatusRef = useRef(addStatus)
+  const oauthAttemptRef = useRef<symbol | null>(null)
   const oauthAccountNoteFormRef = useRef(oauthAccountNoteForm)
   const addTargetGroupIdRef = useRef<string | null>(null)
   const colorPickerRef = useRef<HTMLDivElement>(null)
@@ -712,10 +667,9 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
     showAddModalRef.current = showAddModal
     addTabRef.current = addTab
     oauthUrlRef.current = oauthUrl
-    addStatusRef.current = addStatus
     oauthAccountNoteFormRef.current = oauthAccountNoteForm
     addTargetGroupIdRef.current = addTargetGroupId
-  }, [showAddModal, addTab, oauthUrl, addStatus, oauthAccountNoteForm, addTargetGroupId])
+  }, [showAddModal, addTab, oauthUrl, oauthAccountNoteForm, addTargetGroupId])
 
   useEffect(() => {
     const handleFeatureUnlockChanged = (event: Event) => {
@@ -747,19 +701,16 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
     }
   }, [antigravitySeamlessSwitchUnlocked, showSwitchHistoryModal, switchHistoryClearConfirmOpen])
 
-  // 获取账号的配额数据 (modelId -> percentage)
-  const getAccountQuotas = (account: Account): Record<string, number> => {
-    const quotas: Record<string, number> = {}
-    if (account.quota?.models) {
-      for (const model of account.quota.models) {
-        quotas[model.name] = model.percentage
-      }
-    }
-    return quotas
-  }
-
   const getQuotaDisplayItems = (account: Account) =>
     getAntigravityQuotaDisplayItems(account, displayGroups)
+
+  const compactQuotas = useMemo(
+    () => buildAntigravityCompactQuotas(viewMode === 'compact' ? accounts : [], displayGroups),
+    [accounts, displayGroups, quotaResetTick, viewMode],
+  )
+  const compactGroupIds = [...new Set([
+    ...compactGroupOrder, ...displayGroups.map(group => group.id), ...compactQuotas.legend.keys(),
+  ])]
 
   const getAvailableAICreditsDisplay = (account: Account): string => {
     const credits = account.quota?.credits || []
@@ -1073,7 +1024,7 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
         sortBy,
         sortDirection,
         displayGroups,
-        currentAccountId: currentAccount?.id ?? null,
+        currentAccountId: currentAccount?.id,
         customSortOrderIndex,
       }),
     [currentAccount?.id, displayGroups, sortBy, sortDirection, customSortOrderIndex]
@@ -1110,8 +1061,8 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
     }
 
     // 搜索过滤
-    if (searchQuery.trim()) {
-      const query = searchQuery.toLowerCase()
+    const query = searchQuery.trim().toLowerCase()
+    if (query) {
       result = result.filter((acc) => acc.email.toLowerCase().includes(query))
     }
 
@@ -1149,7 +1100,21 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
     isAbnormalAccount,
     grouping.activeGroupId,
     grouping.filterAccountsByGroup,
+    quotaResetTick,
   ])
+
+  const selected = useMemo(() => {
+    if (selectedIds.size === 0) return selectedIds
+    const matchingIds = new Set(filteredAccounts.map((account) => account.id))
+    const matchingSelection = new Set([...selectedIds].filter((id) => matchingIds.has(id)))
+    return matchingSelection.size === selectedIds.size ? selectedIds : matchingSelection
+  }, [filteredAccounts, selectedIds])
+
+  useEffect(() => {
+    if (selected !== selectedIds) {
+      setSelected((current) => current === selectedIds ? selected : current)
+    }
+  }, [selected, selectedIds])
 
   const groupedAccounts = useMemo(() => {
     if (!groupByTag) return [] as Array<[string, typeof filteredAccounts]>
@@ -1246,11 +1211,7 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
         }
       }
       const order = parse('compactGroupOrder')
-      const ids = displayGroups.map(group => group.id)
-      const validOrder = Array.isArray(order)
-        ? [...new Set(order.filter((id): id is string => typeof id === 'string' && ids.includes(id)))]
-        : []
-      setCompactGroupOrder([...validOrder, ...ids.filter(id => !validOrder.includes(id))])
+      setCompactGroupOrder(Array.isArray(order) ? order.filter(id => typeof id === 'string') : [])
       setGroupColors(parse('compactGroupColors') ?? {})
       const hidden = parse('compactHiddenGroups')
       setHiddenGroups(new Set(Array.isArray(hidden) ? hidden.filter(id => typeof id === 'string') : []))
@@ -1258,15 +1219,7 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
     reload()
     window.addEventListener('agtools:compact-groups-changed', reload)
     return () => window.removeEventListener('agtools:compact-groups-changed', reload)
-  }, [displayGroups])
-
-  // 获取按紧凑模式排序后的分组
-  const getOrderedDisplayGroups = () => {
-    if (compactGroupOrder.length === 0) return displayGroups
-    return compactGroupOrder
-      .map((id) => displayGroups.find((g) => g.id === id))
-      .filter((g): g is DisplayGroup => g !== undefined)
-  }
+  }, [])
 
   // 获取模型颜色索引
   const getGroupColorIndex = (groupId: string, fallbackIndex: number) => {
@@ -1315,7 +1268,7 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
   const handleDragMove = (targetGroupId: string) => {
     if (!draggedGroupId || draggedGroupId === targetGroupId) return
 
-    const newOrder = [...compactGroupOrder]
+    const newOrder = [...compactGroupIds]
     const draggedIndex = newOrder.indexOf(draggedGroupId)
     const targetIndex = newOrder.indexOf(targetGroupId)
 
@@ -1327,11 +1280,13 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
   }
 
   const handleDragEnd = async () => {
-    if (draggedGroupId && compactGroupOrder.length > 0) {
-      // Persist order to backend and localStorage
+    if (draggedGroupId) {
       try {
-        await updateGroupOrder(compactGroupOrder)
-        await saveDurableUiSetting('compactGroupOrder', JSON.stringify(compactGroupOrder))
+        await saveDurableUiSetting('compactGroupOrder', JSON.stringify(compactGroupIds))
+        const modelGroupIds = new Set(displayGroups.map(group => group.id))
+        if (modelGroupIds.has(draggedGroupId)) {
+          await updateGroupOrder(compactGroupIds.filter(id => modelGroupIds.has(id)))
+        }
       } catch (e) {
         console.error('Failed to save group order:', e)
       }
@@ -1347,6 +1302,8 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
     let unlisten: UnlistenFn | undefined
 
     listen<string>('accounts:refresh', async ({ payload }) => {
+      // OAuth completion syncs the saved account and queues its own quota refresh.
+      if (payload === 'oauth_login') return
       if (isAntigravityDeletionRefresh(payload)) {
         await grouping.reloadGroups()
         return
@@ -1377,6 +1334,57 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
     }
   }, [fetchAccounts, fetchCurrentAccount, grouping.reloadGroups, loadVerificationHistory, refreshQuota])
 
+  const resetAddModalState = useCallback(() => {
+    oauthAttemptRef.current = null
+    setAddStatus('idle')
+    setAddMessage('')
+    setTokenInput('')
+    setOauthUrlCopied(false)
+    setOauthCallbackInput('')
+    setOauthCallbackSubmitting(false)
+    setOauthCallbackError(null)
+  }, [])
+
+  const runOAuthAdd = useCallback(async (authorize: () => Promise<Account>) => {
+    if (oauthAttemptRef.current) return
+    const attempt = Symbol()
+    oauthAttemptRef.current = attempt
+    const targetGroupId = addTargetGroupIdRef.current
+    setOauthCallbackSubmitting(false)
+    setOauthCallbackError(null)
+    setAddStatus('loading')
+    setAddMessage(t('accounts.oauth.authorizing'))
+
+    try {
+      const account = await authorize()
+      if (oauthAttemptRef.current === attempt) {
+        setAddStatus('success')
+        setAddMessage(t('messages.actionSuccess', { action: t('modals.addAccount.title') }))
+        setTimeout(() => {
+          if (oauthAttemptRef.current !== attempt) return
+          setShowAddModal(false)
+          setOauthUrl('')
+          resetAddModalState()
+        }, 1200)
+      }
+      void fetchAccounts({ background: true, fresh: true })
+      void fetchCurrentAccount(antigravityRuntimeTarget, { fresh: true })
+      void emitAccountsChanged({ platformId: 'antigravity', accountId: account.id, reason: 'oauth' })
+      void assignAccountsToAddTargetGroup([account], targetGroupId).catch((error: unknown) => {
+        setMessage({ text: t('accounts.groups.error.addFailed', { error: String(error) }), tone: 'error' })
+      })
+    } catch (error) {
+      if (oauthAttemptRef.current !== attempt) return
+      oauthAttemptRef.current = null
+      const rawError = String(error)
+      const reason = rawError.replace(/^Error:\s*/, '')
+      setAddStatus('error')
+      setAddMessage(t('accounts.oauth.failed', {
+        error: reason.startsWith('AUTHORIZATION_BROWSER_') ? t(browserErrorKey(reason)) : rawError,
+      }))
+    }
+  }, [antigravityRuntimeTarget, assignAccountsToAddTargetGroup, fetchAccounts, fetchCurrentAccount, resetAddModalState, t])
+
   // Click outside to close color picker
   useEffect(() => {
     if (!showColorPicker) return
@@ -1384,7 +1392,7 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
     const handleClickOutside = (e: MouseEvent) => {
       if (
         colorPickerRef.current &&
-        !colorPickerRef.current.contains(e.target as Node)
+        !containsWithScrollbar(colorPickerRef.current, e.target as Node)
       ) {
         setShowColorPicker(null)
         setColorPickerPos(null)
@@ -1396,53 +1404,25 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
   }, [showColorPicker])
 
   useEffect(() => {
-    let unlistenUrl: UnlistenFn | undefined
-    let unlistenCallback: UnlistenFn | undefined
-
-    listen<string>('oauth-url-generated', (event) => {
+    const stopUrl = subscribeTauriEvent<string>('oauth-url-generated', (event) => {
       setOauthUrl(String(event.payload || ''))
-    }).then((fn) => {
-      unlistenUrl = fn
     })
 
-    listen('oauth-callback-received', async () => {
+    const stopCallback = subscribeTauriEvent('oauth-callback-received', () => {
       if (!showAddModalRef.current) return
       if (addTabRef.current !== 'oauth') return
-      if (addStatusRef.current === 'loading') return
       if (!oauthUrlRef.current) return
 
-      setOauthCallbackSubmitting(false)
-      setOauthCallbackError(null)
-      setAddStatus('loading')
-      setAddMessage(t('accounts.oauth.authorizing'))
-      try {
-        const newAccount = await accountService.completeOAuthLogin(
-          buildAntigravityAccountNoteUpdate(oauthAccountNoteFormRef.current),
-        )
-        await fetchAccounts()
-        await fetchCurrentAccount(antigravityRuntimeTarget)
-        await assignAccountsToAddTargetGroup([newAccount], addTargetGroupIdRef.current)
-        setAddStatus('success')
-        setAddMessage(t('accounts.oauth.success'))
-        setTimeout(() => {
-          setShowAddModal(false)
-          setAddStatus('idle')
-          setAddMessage('')
-          setOauthUrl('')
-        }, 1200)
-      } catch (e) {
-        setAddStatus('error')
-        setAddMessage(t('accounts.oauth.failed', { error: String(e) }))
-      }
-    }).then((fn) => {
-      unlistenCallback = fn
+      void runOAuthAdd(() => accountService.completeOAuthLogin(
+        buildAntigravityAccountNoteUpdate(oauthAccountNoteFormRef.current),
+      ))
     })
 
     return () => {
-      if (unlistenUrl) unlistenUrl()
-      if (unlistenCallback) unlistenCallback()
+      stopUrl()
+      stopCallback()
     }
-  }, [assignAccountsToAddTargetGroup, fetchAccounts, fetchCurrentAccount])
+  }, [runOAuthAdd])
 
   useEffect(() => {
     if (!showAddModal || addTab !== 'oauth' || oauthUrl) return
@@ -1586,16 +1566,6 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
     }
   }
 
-  const resetAddModalState = useCallback(() => {
-    setAddStatus('idle')
-    setAddMessage('')
-    setTokenInput('')
-    setOauthUrlCopied(false)
-    setOauthCallbackInput('')
-    setOauthCallbackSubmitting(false)
-    setOauthCallbackError(null)
-  }, [])
-
   const openAddModal = useCallback((tab: 'oauth' | 'token' | 'import') => {
     setAddTargetGroupId(resolveValidAccountGroupId(grouping.activeGroupId))
     setAddTab(tab)
@@ -1674,50 +1644,13 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
     void confirmDeleteTag()
   });
 
-  const runModalAction = async (
-    label: string,
-    action: () => Promise<void>,
-    closeOnSuccess = true
-  ) => {
-    setAddStatus('loading')
-    setAddMessage(t('messages.actionRunning', { action: label }))
-    try {
-      await action()
-      setAddStatus('success')
-      setAddMessage(t('messages.actionSuccess', { action: label }))
-      if (closeOnSuccess) {
-        setTimeout(() => {
-          setShowAddModal(false)
-          resetAddModalState()
-        }, 1200)
-      }
-    } catch (e) {
-      setAddStatus('error')
-      setAddMessage(
-        t('messages.actionFailed', { action: label, error: String(e) })
-      )
-    }
-  }
+  const handleOAuthStart = (browserId: string | null) => runOAuthAdd(() => accountService.startOAuthLogin(
+    buildAntigravityAccountNoteUpdate(oauthAccountNoteForm), browserId,
+  ))
 
-  const handleOAuthStart = async () => {
-    await runModalAction(t('modals.import.oauthAction'), async () => {
-      const account = await startOAuthLogin(buildAntigravityAccountNoteUpdate(oauthAccountNoteForm))
-      await fetchAccounts()
-      await fetchCurrentAccount(antigravityRuntimeTarget)
-      await assignAccountsToAddTargetGroup([account])
-    })
-  }
-
-  const handleOAuthComplete = async () => {
-    await runModalAction(t('modals.import.oauthAction'), async () => {
-      const account = await accountService.completeOAuthLogin(
-        buildAntigravityAccountNoteUpdate(oauthAccountNoteForm),
-      )
-      await fetchAccounts()
-      await fetchCurrentAccount(antigravityRuntimeTarget)
-      await assignAccountsToAddTargetGroup([account])
-    })
-  }
+  const handleOAuthComplete = () => runOAuthAdd(() => accountService.completeOAuthLogin(
+    buildAntigravityAccountNoteUpdate(oauthAccountNoteForm),
+  ))
 
   const handleSavePendingOAuthAccount = async () => {
     if (savingPendingOAuthAccount) return
@@ -1767,26 +1700,6 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
     }
   }
 
-  const handlePendingOAuthStart = async () => {
-    if (!pendingOAuthAccount) return
-    await runModalAction(t('modals.import.oauthAction'), async () => {
-      const account = await accountService.startOAuthLogin(buildAntigravityAccountNoteUpdate(oauthAccountNoteForm))
-      await fetchAccounts()
-      await fetchCurrentAccount(antigravityRuntimeTarget)
-      await assignAccountsToAddTargetGroup([account])
-    })
-  }
-
-  const handlePendingOAuthComplete = async () => {
-    if (!pendingOAuthAccount) return
-    await runModalAction(t('modals.import.oauthAction'), async () => {
-      const account = await accountService.completeOAuthLogin(buildAntigravityAccountNoteUpdate(oauthAccountNoteForm))
-      await fetchAccounts()
-      await fetchCurrentAccount(antigravityRuntimeTarget)
-      await assignAccountsToAddTargetGroup([account])
-    })
-  }
-
   const handleSwitch = (accountId: string) => {
     setMessage(null)
     const targetAccount = accounts.find((account) => account.id === accountId)
@@ -1803,11 +1716,22 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
     if (!launchAccountId) return
     setSwitching(launchAccountId)
     try {
-      const account = client === 'cli'
-        ? await accountService.switchAntigravityCli(launchAccountId, launch, options)
-        : await switchAccount(launchAccountId, client, launch, true)
-      if (client !== 'cli') setAntigravityRuntimeTarget(client)
-      setMessage({ text: t('messages.switched', { email: maskAccountText(account.email) }) })
+      if (client === 'cli') {
+        const account = await accountService.switchAntigravityCli(launchAccountId, launch, options)
+        setMessage({ text: t('messages.switched', { email: maskAccountText(account.email) }) })
+        return
+      }
+      const { account, sshResults, sshError, launchError } = await switchAccountFromDialog(launchAccountId, client, launch)
+      setAntigravityRuntimeTarget(client)
+      const localResult = t('messages.switched', { email: maskAccountText(account.email) })
+      const count = sshResults.filter(({ outcome }) => outcome === 'verified').length
+      const incomplete = sshResults.filter(({ outcome }) => outcome !== 'verified')
+      const messages = [localResult]
+      if (count) messages.push(t('antigravity.ssh.synced', { count }))
+      messages.push(...incomplete.map(({ label, outcome }) => t(`antigravity.ssh.outcome.${outcome}`, { host: label })))
+      if (sshError) messages.push(t('antigravity.ssh.failed'))
+      setMessage({ text: messages.join(' · '), tone: incomplete.length || sshError ? 'error' : undefined })
+      if (launchError) throw new AntigravityPostSwitchLaunchError(launchError)
     } finally {
       void Promise.allSettled([
         fetchAccounts(), fetchCurrentAccount('antigravity'), fetchCurrentAccount('antigravity_ide'),
@@ -1920,9 +1844,7 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
       }
       return value.toFixed(2).replace(/\.?0+$/, '')
     }
-    const hitGroupText = (reason.hitGroups || [])
-      .map((group) => `${group.groupName}=${group.percentage}%`)
-      .join('、')
+    const quotaReason = formatAntigravityAutoSwitchQuotaReason(reason)
     const selectedGroupText = (reason.selectedGroupNames || []).join('、')
     const creditsThresholdText =
       reason.creditsEnabled && typeof reason.creditsThreshold === 'number'
@@ -1933,11 +1855,11 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
       : '-'
     return t('accounts.switchHistory.autoReason', {
       rule: formatSwitchHistoryAutoRule(reason.rule),
-      quotaThreshold: reason.threshold,
+      quotaThreshold: quotaReason.quotaThreshold,
       creditsThreshold: creditsThresholdText,
       scope: formatSwitchHistoryAutoScope(reason.scopeMode),
       selectedGroups: selectedGroupText || '-',
-      hitGroups: hitGroupText || '-',
+      hitGroups: quotaReason.hitGroups || '-',
       currentCredits: currentCreditsText,
       candidates: reason.candidateCount ?? 0,
       defaultValue:
@@ -2258,21 +2180,21 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
     }
   }
 
-  const handleExport = async () => {
-    const visibleIdSet = new Set(filteredAccounts.map((account) => account.id))
-    const selectedVisibleIds = Array.from(selected).filter((id) => visibleIdSet.has(id))
-    const ids = selectedVisibleIds.length > 0 ? selectedVisibleIds : filteredAccounts.map((account) => account.id)
+  const startAccountsExport = async (ids: string[], fileNameBase?: string) => {
     if (ids.length === 0) return
+    exportSensitiveRefreshSeqRef.current += 1
     exportAccountIdsRef.current = ids
     includeExportSensitiveNotesRef.current = false
     setIncludeExportSensitiveNotes(false)
-    await exportModal.startExport(ids)
+    await exportModal.startExport(ids, fileNameBase)
   }
 
-  const exportSelectionCount = filteredAccounts.reduce(
-    (count, account) => count + (selected.has(account.id) ? 1 : 0),
-    0,
-  )
+  const handleExport = async () => {
+    const ids = selected.size > 0 ? Array.from(selected) : filteredAccounts.map((account) => account.id)
+    await startAccountsExport(ids)
+  }
+
+  const exportSelectionCount = selected.size
 
   const toggleSelect = (id: string) => {
     const next = new Set(selected)
@@ -2459,12 +2381,11 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
         setAccountNoteFieldError(null)
       }
       if (Object.prototype.hasOwnProperty.call(update, 'mailUrl')) {
-        setAccountNoteMailPreview(null)
-        setAccountNoteMailPreviewError(null)
+        resetAccountNoteMailPreview()
       }
       setAccountNoteError(null)
     },
-    [oauthAccountNoteMode, setAccountNoteError],
+    [oauthAccountNoteMode, resetAccountNoteMailPreview, setAccountNoteError],
   )
 
   const copyAccountNoteValue = useCallback(async (key: string, value: string) => {
@@ -2544,24 +2465,30 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
     return secret ? getMfaOtpToken(secret) : ''
   }, [activeAccountNoteForm.twoFactorSecret, mfaTimeRemaining])
 
-  const renderAccountNoteChip = useCallback((account: Account) => {
+  const renderAccountProxyButton = (account: Account) => (
+    <AntigravityAccountProxyButton account={account} onOpen={(accountId) => openProxyManagement({ section: 'accounts', platform: 'antigravity', accountId })} />
+  )
+
+  const renderAccountMetaActions = (account: Account, showProxy: boolean) => {
     const hasNote = hasAntigravityAccountNoteDetails(account)
     return (
-      <button
-        type="button"
-        className={`codex-account-note-chip ${hasNote ? 'has-note' : 'empty-note'}`}
-        onClick={() => openAccountNoteModal(account)}
-        title={hasNote
-          ? getAntigravityAccountNoteTitle(account, t('accounts.accountNote.short', '账号备注'))
-          : t('accounts.accountNote.emptyTitle', '填写账号备注')}
-      >
-        <FileText size={12} />
-        <span>{hasNote ? t('accounts.accountNote.short', '账号备注') : t('accounts.accountNote.addShort', '加备注')}</span>
-      </button>
+      <div className="antigravity-account-meta-actions">
+        <button
+          type="button"
+          className={`codex-account-note-chip ${hasNote ? 'has-note' : 'empty-note'}`}
+          onClick={() => openAccountNoteModal(account)}
+          title={hasNote
+            ? getAntigravityAccountNoteTitle(account, t('accounts.accountNote.short', '账号备注'))
+            : t('accounts.accountNote.emptyTitle', '填写账号备注')}
+        >
+          <FileText size={12} />
+          <span>{hasNote ? t('accounts.accountNote.short', '账号备注') : t('accounts.accountNote.addShort', '加备注')}</span>
+        </button>
+        {showProxy && renderAccountProxyButton(account)}
+      </div>
     )
-  }, [openAccountNoteModal, t])
+  }
 
-  useEscClose((Boolean(editingAccountNoteId) || oauthAccountNoteMode) && !savingAccountNote, closeAccountNoteModal)
 
   const handleSaveTags = async (tags: string[], notes?: string) => {
     if (!showTagModal) return;
@@ -2597,36 +2524,6 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
   const normalizeWarningMessage = (raw: string) =>
     raw.replace(/^Error:\s*/i, '').trim()
 
-  const extractQuotaErrorMessage = (raw: string) => {
-    const trimmed = raw.trim()
-    if (!trimmed) return raw
-    try {
-      const parsed = JSON.parse(trimmed)
-      if (parsed?.error?.message) {
-        return String(parsed.error.message)
-      }
-    } catch (_) {
-      // Keep raw message if it is not JSON.
-    }
-    return raw
-  }
-
-  const renderErrorMessage = (raw: string) => {
-    const message = extractQuotaErrorMessage(raw)
-    const parts = message.split(/(https?:\/\/[^\s]+)/g)
-    const linkRegex = /(https?:\/\/[^\s]+)/
-    return parts.map((part, index) => {
-      if (linkRegex.test(part)) {
-        return (
-          <a key={`link-${index}`} href={part} target="_blank" rel="noreferrer">
-            {part}
-          </a>
-        )
-      }
-      return <span key={`text-${index}`}>{part}</span>
-    })
-  }
-
   const isAuthFailure = (message: string) => {
     const lower = message.toLowerCase()
     return (
@@ -2651,14 +2548,15 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
   }
 
   const buildWarningMapFromDetails = (details: string[]) => {
-    const next: Record<string, { kind: 'auth' | 'error'; message: string }> = {}
+    const next: typeof refreshWarnings = {}
+    const updatedAccounts = new Map(useAccountStore.getState().accounts.map((account) => [account.email, account]))
     details.forEach((detail) => {
       const parsed = parseRefreshDetail(detail)
       if (!parsed) return
       const reason = normalizeWarningMessage(parsed.reason)
       next[parsed.email] = {
         kind: isAuthFailure(reason) ? 'auth' : 'error',
-        message: reason
+        lastUpdated: updatedAccounts.get(parsed.email)?.quota?.last_updated,
       }
     })
     return next
@@ -2666,13 +2564,13 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
 
   useEffect(() => {
     if (Object.keys(refreshWarnings).length === 0) return
-    const existing = new Set(accounts.map((acc) => acc.email))
+    const existing = new Map(accounts.map((acc) => [acc.email, acc]))
     setRefreshWarnings((prev) => {
       let changed = false
-      const next: Record<string, { kind: 'auth' | 'error'; message: string }> =
-        {}
+      const next: typeof prev = {}
       Object.entries(prev).forEach(([email, warning]) => {
-        if (existing.has(email)) {
+        const account = existing.get(email)
+        if (account && account.quota?.last_updated === warning.lastUpdated) {
           next[email] = warning
         } else {
           changed = true
@@ -2694,6 +2592,15 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
       t={t}
     />
   );
+
+  const renderQuotaRefreshError = (account: Account, hasQuotaError: boolean, isForbidden: boolean) => {
+    if (isForbidden || !hasQuotaError || isAccountNeedsReauth(account, verificationStatusMap)) return null
+    return (
+      <div className="quota-empty">
+        {t('common.shared.quota.queryFailed')}
+      </div>
+    )
+  }
 
   const renderAccountTags = (account: Account) => {
     const tags = (account.tags ?? []).map((tag) => tag.trim()).filter(Boolean)
@@ -2721,19 +2628,13 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
       const isDisabled = account.disabled
       const isForbidden = Boolean(account.quota?.is_forbidden)
       const isSelected = selected.has(account.id)
-      const quotaError = account.quota_error
       const hasValidModels = Boolean(account.quota?.models && account.quota.models.length > 0)
-      const isSpuriousSubscriptionError =
-        hasValidModels &&
-        (quotaError?.reason === 'SUBSCRIPTION_REQUIRED' ||
-          Boolean(quotaError?.message?.includes('valid license')))
-      const hasQuotaError = Boolean(quotaError?.message) && !isSpuriousSubscriptionError
+      const hasQuotaError = Boolean(getAntigravityQuotaRefreshError(account))
       const warning = refreshWarnings[account.email]
       const warningLabel =
         warning?.kind === 'auth'
           ? t('accounts.status.authInvalid')
           : t('accounts.status.refreshFailed')
-      const warningTitle = warning?.message || ''
       const forbiddenTitle = t('accounts.status.forbidden_tooltip')
       const disabledTitle = isDisabled
         ? `${t('accounts.status.disabled')}${account.disabled_reason ? `: ${account.disabled_reason}` : ''}`
@@ -2776,8 +2677,8 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
                 {t('accounts.status.current')}
               </span>
             )}
-            {warning && (
-              <span className="status-pill warning" title={warningTitle}>
+            {warning && !hasQuotaError && (
+              <span className="status-pill warning" title={warningLabel}>
                 <CircleAlert size={12} />
                 {warningLabel}
               </span>
@@ -2812,7 +2713,7 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
           </div>
 
           <div className="account-sub-line antigravity-account-meta-inline">
-            {renderAccountNoteChip(account)}
+            {renderAccountMetaActions(account, false)}
             {isPendingAntigravityAccount(account) && (
               <button type="button" className="btn btn-sm btn-outline" onClick={() => openPendingOAuthAccount(account)}>
                 {t('codex.pendingAuth.authorizeAction', '授权添加')}
@@ -2883,21 +2784,13 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
           )}
 
           <div className="card-quota-grid antigravity-card-quota">
+            {renderQuotaRefreshError(account, hasQuotaError, isForbidden)}
             {isForbidden ? (
               <div className="quota-forbidden" title={forbiddenTitle}>
                 <Lock size={14} />
                 <span>{t('accounts.status.forbidden_msg')}</span>
               </div>
-            ) : (
-              <>
-                {hasQuotaError && !isAccountNeedsReauth(account, verificationStatusMap) && (
-                  <div className="quota-empty" title={quotaError?.message}>
-                    {t('common.shared.quota.queryFailed', '配额查询失败')}
-                  </div>
-                )}
-                {renderCustomQuotaSection(account, false)}
-              </>
-            )}
+            ) : renderCustomQuotaSection(account, false)}
             {availableCreditsDisplay !== '' && <div className="quota-credits-field">
               <span className="quota-credits-label">
                 {t('common.shared.credits.availableAiCredits', 'Available AI Credits')}: {availableCreditsDisplay}
@@ -2907,9 +2800,10 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
 
           {accountTags && <div className="card-tags">{accountTags}</div>}
           <div className="card-footer antigravity-card-footer">
+            <AntigravityQuotaStatusNotice account={account} onDetails={() => setShowErrorModal(account.id)} />
             <AccountLastUsed accountId={account.id} lastSwitchedAt={account.last_switched_at} refreshAt={account.quota?.last_updated} createdAt={account.created_at} formatDate={formatDate} />
             <div className="card-actions">
-              <AntigravityAccountProxyButton account={account} onOpen={setProxyDialogAccountId} />
+              {renderAccountProxyButton(account)}
               {isPendingAntigravityAccount(account) && (
                 <button
                   type="button"
@@ -2934,6 +2828,7 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
                 </button>
               )}
               <button
+                type="button"
                 className="card-action-btn"
                 onClick={() => setShowQuotaModal(account.id)}
                 title={t('accounts.actions.viewDetails')}
@@ -2941,6 +2836,7 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
                 <CircleAlert size={14} />
               </button>
               <button
+                type="button"
                 className="card-action-btn"
                 onClick={() => openTagModal(account.id)}
                 title={t('accounts.editTags', '编辑标签')}
@@ -2989,6 +2885,7 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
                 )}
               </button>
               <button
+                type="button"
                 className="card-action-btn export-btn"
                 onClick={() => handleExportSingle(account)}
                 title={t('accounts.export')}
@@ -2996,6 +2893,7 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
                 <Upload size={14} />
               </button>
               <button
+                type="button"
                 className="card-action-btn danger"
                 onClick={() => handleDelete(account.id)}
                 title={t('common.recycleBin.move')}
@@ -3014,7 +2912,7 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
   // 渲染卡片视图
   const renderGridView = () => {
     return (
-      <div className="grid-view-container">
+      <div className="grid-view-container antigravity-grid-view">
         {!groupByTag ? (
           <div className="accounts-grid">
             {renderInlineFolderCards()}
@@ -3045,33 +2943,18 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
     const baseName = account.email.includes('@')
       ? account.email.slice(0, account.email.indexOf('@'))
       : account.email
-    exportAccountIdsRef.current = [account.id]
-    includeExportSensitiveNotesRef.current = false
-    setIncludeExportSensitiveNotes(false)
-    await exportModal.startExport([account.id], baseName)
+    await startAccountsExport([account.id], baseName)
   }
 
-  // 渲染紧凑视图 - 只显示邮箱和配额百分比
-	  const renderCompactView = () => {
-    // 获取排序后的分组
-    const orderedGroups = getOrderedDisplayGroups()
-    // 过滤隐藏的分组用于显示配额
-    const visibleGroups = orderedGroups.filter((g) => !hiddenGroups.has(g.id))
-
-    // 构建分组配置用于计算综合配额
-    const groupSettings: GroupSettings = {
-      groupMappings: {},
-      groupNames: {},
-      groupOrder: orderedGroups.map((g) => g.id),
-      updatedAt: 0,
-      updatedBy: 'desktop'
-    }
-    for (const group of orderedGroups) {
-      groupSettings.groupNames[group.id] = group.name
-      for (const modelId of group.models) {
-        groupSettings.groupMappings[modelId] = group.id
-      }
-    }
+  const renderCompactView = () => {
+    const orderedGroups = compactGroupIds.flatMap(id => {
+      const name = compactQuotas.legend.get(id)
+      return name ? [{ id, name }] : []
+    })
+    const visibleGroups = orderedGroups.flatMap(({ id }, index) => {
+      const color = colorOptions[getGroupColorIndex(id, index % colorOptions.length)] ?? colorOptions[0]
+      return hiddenGroups.has(id) ? [] : [{ id, color: color.color }]
+    })
 
     const renderCompactCards = (items: Account[]) =>
       items.map((account) => {
@@ -3079,8 +2962,6 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
         const tierBadge = getAntigravityTierBadge(account.quota)
         const credits = getAvailableAICreditsDisplay(account)
         const creditsText = credits === '' ? '' : `${t('common.shared.credits.availableAiCredits')}: ${credits}`
-        const quotas = getAccountQuotas(account)
-        const overallQuota = calculateOverallQuota(quotas)
         const isSelected = selected.has(account.id)
         const isDisabled = account.disabled
         const isForbidden = Boolean(account.quota?.is_forbidden)
@@ -3089,42 +2970,20 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
           warning?.kind === 'auth'
             ? t('accounts.status.authInvalid')
             : t('accounts.status.refreshFailed')
-        const warningTitle = warning?.message || ''
+        const hasQuotaError = Boolean(getAntigravityQuotaRefreshError(account))
         const forbiddenTitle = t('accounts.status.forbidden_tooltip')
         const disabledTitle = isDisabled
           ? `${t('accounts.status.disabled')}${account.disabled_reason ? `: ${account.disabled_reason}` : ''}`
           : ''
         const statusHints = []
-        if (warning) statusHints.push(warningTitle || warningLabel)
+        if (hasQuotaError && !isForbidden && !isAccountNeedsReauth(account, verificationStatusMap)) {
+          statusHints.push(t('common.shared.quota.queryFailed'))
+        } else if (warning) {
+          statusHints.push(warningLabel)
+        }
         if (isDisabled) statusHints.push(disabledTitle || t('accounts.status.disabled'))
         if (isForbidden) statusHints.push(forbiddenTitle)
         const statusTitle = statusHints.join(' / ')
-
-        // 获取可见分组的配额（按排序后的顺序，排除隐藏的和无配额数据的）
-        const groupQuotas = visibleGroups
-          .map((group) => {
-            const colorIdx = getGroupColorIndex(
-              group.id,
-              orderedGroups.findIndex((g) => g.id === group.id) % 8
-            )
-            const percentage = calculateGroupQuota(
-              group.id,
-              quotas,
-              groupSettings
-            )
-            return {
-              id: group.id,
-              name: group.name,
-              percentage,
-              color: colorOptions[colorIdx]?.color || colorOptions[0].color
-            }
-          })
-          .filter((gq) => gq.percentage !== null) as Array<{
-            id: string
-            name: string
-            percentage: number
-            color: string
-          }>
 
         const isSwitching = switching === account.id
 
@@ -3150,7 +3009,7 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
             <span
               className={`${styles.email} ${tierBadge.tier === 'PRO' || tierBadge.tier === 'ULTRA' ? styles.emailGradient : ''}`}
             >
-              {(warning || isDisabled || isForbidden) && (
+              {statusTitle && (
                 <span className={styles.statusIcon} title={statusTitle}>
                   !
                 </span>
@@ -3162,30 +3021,11 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
             <span className={`tier-badge ${tierBadge.className}`} title={tierBadge.rawTier || tierBadge.label}>
               {tierBadge.label}
             </span>
-            <div className={styles.quotas}>
-              {groupQuotas.length > 0 ? (
-                groupQuotas.map((gq) => (
-                  <span
-                    key={gq.id}
-                    className={`${styles.quota} ${gq.percentage >= 50 ? styles.quotaHigh : gq.percentage >= 20 ? styles.quotaMedium : styles.quotaLow}`}
-                    title={gq.name}
-                  >
-                    <span
-                      className={styles.dot}
-                      style={{ background: gq.color }}
-                    />
-                    <span className={styles.quotaGroupName}>{gq.name}</span>
-                    {gq.percentage}%
-                  </span>
-                ))
-              ) : (
-                <span
-                  className={`${styles.quota} ${overallQuota >= 50 ? styles.quotaHigh : overallQuota >= 20 ? styles.quotaMedium : styles.quotaLow}`}
-                >
-                  {overallQuota}%
-                </span>
-              )}
-            </div>
+            <AntigravityCompactQuotas
+              groups={visibleGroups}
+              items={compactQuotas.byAccount.get(account.id)}
+              t={t}
+            />
             <button
               type="button"
               className={`${styles.noteBtn} ${hasAntigravityAccountNoteDetails(account) ? styles.noteBtnActive : ''}`}
@@ -3221,6 +3061,7 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
               <Play size={12} />
             </button>
             <div className={styles.antigravityAccountMeta}>
+              <AntigravityQuotaStatusNotice account={account} onDetails={() => setShowErrorModal(account.id)} />
               {creditsText && <span className={styles.antigravityCredits} title={creditsText}>{creditsText}</span>}
               <AccountLastUsed accountId={account.id} lastSwitchedAt={account.last_switched_at} refreshAt={account.quota?.last_updated} createdAt={account.created_at} formatDate={formatDate} />
             </div>
@@ -3239,7 +3080,7 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
               onMouseLeave={handleDragEnd}
             >
               {orderedGroups.map((group, index) => {
-                const colorIdx = getGroupColorIndex(group.id, index % 8)
+                const colorIdx = getGroupColorIndex(group.id, index % colorOptions.length)
                 const isHidden = hiddenGroups.has(group.id)
                 const isPickerOpen = showColorPicker === group.id
 
@@ -3270,7 +3111,7 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
                       />
                     </span>
 
-                    <span className={styles.legendName}>{group.name}</span>
+                    <span className={styles.legendName} title={group.name}>{group.name}</span>
 
                     {/* 显示/隐藏切换 */}
                     <button
@@ -3342,7 +3183,7 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
                 const groupId = showColorPicker
                 const currentColorIdx = getGroupColorIndex(
                   groupId,
-                  orderedGroups.findIndex((g) => g.id === groupId) % 8
+                  orderedGroups.findIndex((g) => g.id === groupId) % colorOptions.length
                 )
                 return (
                   <span
@@ -3369,19 +3210,13 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
       const accountNote = account.notes?.trim()
       const availableCreditsDisplay = getAvailableAICreditsDisplay(account)
       const isForbidden = Boolean(account.quota?.is_forbidden)
-      const quotaError = account.quota_error
       const hasValidModels = Boolean(account.quota?.models && account.quota.models.length > 0)
-      const isSpuriousSubscriptionError =
-        hasValidModels &&
-        (quotaError?.reason === 'SUBSCRIPTION_REQUIRED' ||
-          Boolean(quotaError?.message?.includes('valid license')))
-      const hasQuotaError = Boolean(quotaError?.message) && !isSpuriousSubscriptionError
+      const hasQuotaError = Boolean(getAntigravityQuotaRefreshError(account))
       const warning = refreshWarnings[account.email]
       const warningLabel =
         warning?.kind === 'auth'
           ? t('accounts.status.authInvalid')
           : t('accounts.status.refreshFailed')
-      const warningTitle = warning?.message || ''
       const forbiddenTitle = t('accounts.status.forbidden_tooltip')
       const disabledTitle = account.disabled
         ? `${t('accounts.status.disabled')}${account.disabled_reason ? `: ${account.disabled_reason}` : ''}`
@@ -3421,7 +3256,7 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
                 )}
               </div>
               <div className="account-sub-line antigravity-account-meta-inline">
-                {renderAccountNoteChip(account)}
+                {renderAccountMetaActions(account, true)}
                 {isPendingAntigravityAccount(account) && (
                   <button type="button" className="btn btn-sm btn-outline" onClick={() => openPendingOAuthAccount(account)}>
                     {t('codex.pendingAuth.authorizeAction', '授权添加')}
@@ -3497,7 +3332,6 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
                   {tierBadge.label}
                 </span>
                 <AntigravityGcpTosBadge account={account} />
-                <AntigravityAccountProxyButton account={account} onOpen={setProxyDialogAccountId} />
                 {(() => {
                   const vBadge = getVerificationBadge(account)
                   return vBadge ? (
@@ -3506,8 +3340,9 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
                     </span>
                   ) : null
                 })()}
-                {warning && (
-                  <span className="status-pill warning" title={warningTitle}>
+                <AntigravityQuotaStatusNotice account={account} onDetails={() => setShowErrorModal(account.id)} />
+                {warning && !hasQuotaError && (
+                  <span className="status-pill warning" title={warningLabel}>
                     <CircleAlert size={12} />
                     {warningLabel}
                   </span>
@@ -3529,21 +3364,13 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
           </td>
           <td>
             <div className="quota-grid">
+              {renderQuotaRefreshError(account, hasQuotaError, isForbidden)}
               {isForbidden ? (
                 <div className="quota-forbidden" title={forbiddenTitle}>
                   <Lock size={14} />
                   <span>{t('accounts.status.forbidden_msg')}</span>
                 </div>
-              ) : (
-                <>
-                  {hasQuotaError && !isAccountNeedsReauth(account, verificationStatusMap) && (
-                    <div className="quota-empty" title={quotaError?.message}>
-                      {t('common.shared.quota.queryFailed', '配额查询失败')}
-                    </div>
-                  )}
-                  {renderCustomQuotaSection(account, true)}
-                </>
-              )}
+              ) : renderCustomQuotaSection(account, true)}
               {availableCreditsDisplay !== '' && <div className="quota-credits-field">
                 <span className="quota-credits-label">
                   {t('common.shared.credits.availableAiCredits', 'Available AI Credits')}: {availableCreditsDisplay}
@@ -3577,29 +3404,6 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
                 </button>
               )}
               <button
-                className="action-btn"
-                onClick={() => setShowQuotaModal(account.id)}
-                title={t('accounts.actions.viewDetails')}
-              >
-                <CircleAlert size={16} />
-              </button>
-              <button
-                className="action-btn"
-                onClick={() => openTagModal(account.id)}
-                title={t('accounts.editTags', '编辑标签')}
-              >
-                <Tag size={16} />
-              </button>
-              <button
-                type="button"
-                className={`action-btn ${hasAntigravityAccountNoteDetails(account) ? 'active' : ''}`}
-                onClick={() => isPendingAntigravityAccount(account) ? openPendingOAuthAccount(account) : openAccountNoteModal(account)}
-                title={hasAntigravityAccountNoteDetails(account) ? t('accounts.accountNote.short', '账号备注') : t('accounts.accountNote.emptyTitle', '填写账号备注')}
-                aria-label={t('accounts.accountNote.title', '账号备注')}
-              >
-                <FileText size={16} />
-              </button>
-              <button
                 className={`action-btn ${!isCurrent ? 'success' : ''}`}
                 onClick={() => handleSwitch(account.id)}
                 disabled={!!switching}
@@ -3631,20 +3435,45 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
                   <RotateCw size={16} />
                 )}
               </button>
-              <button
-                className="action-btn"
-                onClick={() => handleExportSingle(account)}
-                title={t('accounts.export')}
-              >
-                <Upload size={16} />
-              </button>
-              <button
-                className="action-btn danger"
-                onClick={() => handleDelete(account.id)}
-                title={t('common.recycleBin.move')}
-              >
-                <Trash2 size={16} />
-              </button>
+              <ResponsiveDisclosure variant="row">
+                <button
+                  className="action-btn"
+                  onClick={() => setShowQuotaModal(account.id)}
+                  title={t('accounts.actions.viewDetails')}
+                >
+                  <CircleAlert size={16} />
+                </button>
+                <button
+                  type="button"
+                  className={`action-btn ${hasAntigravityAccountNoteDetails(account) ? 'active' : ''}`}
+                  onClick={() => isPendingAntigravityAccount(account) ? openPendingOAuthAccount(account) : openAccountNoteModal(account)}
+                  title={hasAntigravityAccountNoteDetails(account) ? t('accounts.accountNote.short', '账号备注') : t('accounts.accountNote.emptyTitle', '填写账号备注')}
+                  aria-label={t('accounts.accountNote.title', '账号备注')}
+                >
+                  <FileText size={16} />
+                </button>
+                <button
+                  className="action-btn"
+                  onClick={() => openTagModal(account.id)}
+                  title={t('accounts.editTags', '编辑标签')}
+                >
+                  <Tag size={16} />
+                </button>
+                <button
+                  className="action-btn"
+                  onClick={() => handleExportSingle(account)}
+                  title={t('accounts.export')}
+                >
+                  <Upload size={16} />
+                </button>
+                <button
+                  className="action-btn danger"
+                  onClick={() => handleDelete(account.id)}
+                  title={t('common.recycleBin.move')}
+                >
+                  <Trash2 size={16} />
+                </button>
+              </ResponsiveDisclosure>
             </div>
           </td>
         </tr>
@@ -3783,8 +3612,6 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
     handleImportFromTools,
     handleOAuthComplete,
     handleOAuthStart,
-    handlePendingOAuthComplete,
-    handlePendingOAuthStart,
     handleRefresh,
     handleRefreshAll,
     handleRemoveFromGroup,
@@ -3830,7 +3657,6 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
     refreshingAll,
     reloadAccountGroups: grouping.reloadGroups,
     renderCompactView,
-    renderErrorMessage,
     renderGridView,
     renderListView,
     requestDeleteTag,
@@ -3867,8 +3693,6 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
     setShowSwitchHistoryModal,
     setShowTagModal,
     setShowVerificationErrorModal,
-    proxyDialogAccount,
-    setProxyDialogAccountId,
     setSortDirection,
     setSwitchHistoryClearConfirmOpen,
     setTagDeleteConfirm,
@@ -3920,10 +3744,8 @@ export function AccountsPage(props: AccountsPageProps) {
   const tier = launchAccount && getAntigravityTierBadge(launchAccount.quota);
   return <>
     <AccountsOverviewView {...controller} />
-    {controller.proxyDialogAccount && <AntigravityProxyAccountDialog key={controller.proxyDialogAccount.id}
-      account={controller.proxyDialogAccount}
-      onClose={() => controller.setProxyDialogAccountId(null)} />}
     {launchAccount && tier && <AntigravityLaunchDialog key={launchAccount.id}
+      accountId={launchAccount.id}
       account={{ label: controller.maskAccountText(launchAccount.email), badge: <span className={`tier-badge ${tier.className}`} title={tier.rawTier || tier.label}>{tier.label}</span> }}
       initialClient={controller.antigravityRuntimeTarget}
       primaryLabel={() => controller.t('antigravityLaunch.switchAndLaunch')}
@@ -3932,10 +3754,13 @@ export function AccountsPage(props: AccountsPageProps) {
       onSwitchOnly={(client) => confirmLaunchSwitch(client, false)}
       onSyncStandaloneAcp={isWindowsRuntime() ? async () => {
         await accountService.syncAntigravityStandaloneAcp(launchAccount.id)
-        controller.setMessage({ text: [
-          controller.t('messages.switched', { email: controller.maskAccountText(launchAccount.email) }),
-          controller.t('antigravityLaunch.standaloneAcpReconnect'),
-        ].join(' ') })
+        controller.setMessage((current) => ({
+          text: [
+            current?.text ?? controller.t('messages.switched', { email: controller.maskAccountText(launchAccount.email) }),
+            controller.t('antigravityLaunch.standaloneAcpReconnect'),
+          ].join(' · '),
+          tone: current?.tone,
+        }))
       } : undefined}
       onPrepareCopy={() => confirmLaunchSwitch('cli', false)} />}
   </>;

@@ -34,6 +34,10 @@ function harness(event: Record<string, unknown>, options: { detail?: CodexLocalA
     '../../hooks/useModalFocusTrap': { useModalFocusTrap: () => {} },
     '../../hooks/useModalScrollLock': { useModalScrollLock: () => {} },
     '../ModalErrorMessage': { ModalErrorMessage: 'ModalErrorMessage' },
+    '../DiagnosticDialog': {
+      DiagnosticStatus: ({ children }: { children: unknown }) => children,
+      DiagnosticText: ({ text }: { text: string }) => text,
+    },
     '../SingleSelectDropdown': { SingleSelectDropdown: 'SingleSelectDropdown' },
     './CodexRequestTimeoutHint': { CodexRequestTimeoutHint: 'CodexRequestTimeoutHint' },
     './CodexOutputSpeed': { CodexOutputSpeed: 'CodexOutputSpeed' },
@@ -62,7 +66,9 @@ test('a routing rejection shows its full error and local source without captured
 test('an identical error code does not turn unknown history or a successful tool response into an upstream failure', async () => {
   const unknown = harness({ success: false, errorCategory: 'subscription_sharing_unsupported_capability', errorMessage: 'Recorded cause' });
   await settlePromises();
-  assert.match(text(unknown.flush()), /sources.unknown/);
+  const unknownContent = text(unknown.flush());
+  assert.match(unknownContent, /Recorded cause/);
+  assert.doesNotMatch(unknownContent, /sources\.(upstream|gateway)/);
   unknown.unmount();
   const success = harness({ success: true, errorMessage: 'An MCP tool returned an error inside a successful model turn' });
   await settlePromises();

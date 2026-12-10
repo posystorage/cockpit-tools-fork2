@@ -15,6 +15,10 @@ use tokio_tungstenite::tungstenite::{protocol::WebSocketConfig, Message};
 use tokio_tungstenite::{connect_async_with_config, MaybeTlsStream, WebSocketStream};
 use super::rspack_speed_assets::Assets;
 
+#[cfg(test)]
+#[path = "fast_tests.rs"]
+mod tests;
+
 const GUARD_SCRIPT: &str = include_str!("startup_guard.js");
 const PRELOAD_SCRIPT: &str = include_str!("startup_preload.js");
 const SCRIPT: &str = include_str!("fast.js");
@@ -45,7 +49,7 @@ const STATE_SCRIPT: &str = r#";(() => {
   const reusableApiGraph = next.apiService === true && graph?.version === 1 && graph.quota === true
     && (next.nativeFast !== true || graph.fast === true);
   const active = reusableApiGraph || previous?.nativePatchState === 'active'
-    && ['full', 'live-quota', 'fast-only', 'prediction-only', 'rspack'].includes(previous.nativePatchMode)
+    && ['full', 'live-quota', 'fast-only', 'prediction-only', 'rspack', 'rspack-predictions'].includes(previous.nativePatchMode)
     && (previous.nativePatchMode !== 'fast-only' || next.nativeFast === true
       && previous.nativeQuotaPatchState === 'unsupported')
     && (previous.nativePatchMode !== 'prediction-only' || next.nativePredictions === true && next.nativeFast !== true
@@ -91,7 +95,8 @@ const RUNTIME_PROBE_SCRIPT: &str = r#"(() => {
     installed: ready && s?.owner === __COCKPIT_WORKER_OWNER__,
     rspack: [...(document.scripts || [])].some(script => /^app:\/\/-\/assets\/\d+\.[a-f0-9]+\.js$/.test(script.src)),
     preloading: ready && s?.nativePatchState === 'preloading'
-      && typeof window.__cockpitNativeFastComplete === 'function'
+      && (typeof window.__cockpitNativeFastComplete === 'function'
+        || s?.nativePatchMode === 'rspack-predictions')
       && (Object.keys(expected).every(key => s[key] === expected[key])
         // A fallback API worker can precede the credential read. Its optional
         // flags must not seize this same profile's trusted pending graph.
@@ -1799,7 +1804,3 @@ fn local_primary(value: &str) -> bool {
         && name.ends_with(".js")
         && name.len() > "app-primary-.js".len()
 }
-
-#[cfg(test)]
-#[path = "fast_tests.rs"]
-mod tests;

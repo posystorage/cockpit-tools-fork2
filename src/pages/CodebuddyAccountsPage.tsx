@@ -1,3 +1,7 @@
+import { ExternalAuthorizationAction } from '../components/authorization/ExternalAuthorizationAction';
+import { AccountOverviewToolbar } from '../components/AccountOverviewToolbar';
+import { ProviderAccountProxyButton } from '../components/codex/ProviderAccountProxyButton';
+import { ResponsiveDisclosure } from '../components/ResponsiveDisclosure';
 import { useAccountsOverviewFilterState } from '../hooks/useAccountsOverviewFilterState';
 import { useMemo, useCallback, Fragment, useState } from 'react';
 import {
@@ -26,8 +30,8 @@ import {
   getCodebuddyOfficialQuotaModel,
   getCodebuddyPlanBadge,
   getCodebuddyTierBadgeClass,
-  getCodebuddyUsage,
 } from '../types/codebuddy';
+import { getUsage as getCodebuddyUsage } from '../utils/codebuddy-suite/quota-model';
 import { QuickSettingsPopover } from '../components/QuickSettingsPopover';
 import { useProviderAccountsPage } from '../hooks/useProviderAccountsPage';
 import { PlatformOverviewTabsHeader, PlatformOverviewTab } from '../components/platform/PlatformOverviewTabsHeader';
@@ -125,6 +129,9 @@ export function CodebuddyAccountsPage() {
       injectToVSCode: codebuddyService.injectCodebuddyToVSCode,
     },
     getDisplayEmail: (account) => getCodebuddyAccountDisplayEmail(account),
+    isAccountAuthExpired: (accountId) => useCodebuddyAccountStore.getState().accounts.some(
+      (account) => account.id === accountId && account.status === 'expired',
+    ),
   });
 
   const {
@@ -152,7 +159,7 @@ export function CodebuddyAccountsPage() {
     oauthUrl, oauthUrlCopied, oauthUserCode, oauthUserCodeCopied, oauthMeta,
     oauthPolling, oauthTimedOut,
     oauthPrepareError, oauthCompleteError,
-    handleCopyOauthUrl, handleCopyOauthUserCode, handleRetryOauth, handleOpenOauthUrl,
+    handleCopyOauthUrl, handleCopyOauthUserCode, handleRetryOauth,
     handleInjectToVSCode,
     isFlowNoticeCollapsed, setIsFlowNoticeCollapsed,
     currentAccountId, formatDate, normalizeTag,
@@ -428,37 +435,38 @@ export function CodebuddyAccountsPage() {
   }, [resolveResourcePackageTitle, resolveResourceTimeText, t]);
 
   const renderUsageInfo = useCallback((account: CodebuddyAccount) => {
-    const usage = getCodebuddyUsage(account);
+    const authExpired = account.status === 'expired';
+    const usage = getCodebuddyUsage(account, t('common.shared.quota.authExpiredHint'));
+    const planBadge = resolvePlanKey(account);
     return (
       <DosageNotifyUsageStatus
         usage={usage}
         locale={locale}
         accountLabel={maskAccountText(getCodebuddyAccountDisplayEmail(account))}
+        accountBadge={<span className={`diagnostic-dialog-badge tier-badge account-picker-plan ${getCodebuddyTierBadgeClass(planBadge)}`}>{planBadge}</span>}
         normalText={t('codebuddy.usageNormal', '正常')}
-        abnormalText={t('codebuddy.usageAbnormal', '异常')}
+        abnormalText={authExpired ? t('common.shared.quota.authExpired') : t('codebuddy.usageAbnormal', '异常')}
         viewDetailText={t('codebuddy.usageViewDetail', '查看详情')}
         detailTitle={t('codebuddy.usageDetailTitle', '用量状态详情')}
         accountText={t('common.shared.columns.account', '账号')}
-        confirmText={t('common.confirm', '确认')}
-        closeText={t('common.close', '关闭')}
         classPrefix="codebuddy"
       />
     );
-  }, [locale, maskAccountText, t]);
+  }, [locale, maskAccountText, resolvePlanKey, t]);
 
   const renderQuotaQuerySection = useCallback((account: CodebuddyAccount, variant: 'card' | 'table') => {
     const model = getCodebuddyOfficialQuotaModel(account);
     const hasQuotaData =
       model.resources.length > 0 || model.extra.total > 0 || model.extra.remain > 0 || model.extra.used > 0;
-    const refreshFailed = !!account.quota_query_last_error?.trim();
+    const authExpired = account.status === 'expired';
+    const refreshFailed = !authExpired && !!account.quota_query_last_error?.trim();
     const shouldShowQuota = hasQuotaData;
     const statusText = refreshFailed
       ? t('codebuddy.quotaQuery.failedRefreshCompact', '配额查询失败')
       : t('codebuddy.quotaQuery.empty', '暂无可用配额数据');
-    const cachedWarningText = t(
-      'common.shared.quota.cachedRefreshFailed',
-      '刷新失败，以下为上次成功数据',
-    );
+    const cachedWarningText = authExpired
+      ? t('common.shared.quota.cachedData')
+      : t('common.shared.quota.cachedRefreshFailed');
     const updatedAtText = model.updatedAt != null
       ? formatQuotaDateTime(model.updatedAt)
       : null;
@@ -474,7 +482,7 @@ export function CodebuddyAccountsPage() {
           <div className="quota-header codebuddy-quota-header">
             <span className="quota-name">{t('codebuddy.quotaQuery.sectionTitle', '配额查询')}</span>
           </div>
-          {refreshFailed && hasQuotaData && (
+          {(authExpired || refreshFailed) && hasQuotaData && (
             <div className={`quota-cache-warning ${variant === 'table' ? 'table' : ''}`} role="status">
               <CircleAlert size={14} />
               <div className="quota-cache-warning-content">
@@ -521,6 +529,9 @@ export function CodebuddyAccountsPage() {
             <span className="account-email" title={maskAccountText(displayEmail)}>{maskAccountText(displayEmail)}</span>
             {isCurrent && <span className="current-tag">{t('accounts.status.current', '当前')}</span>}
             <span className={`tier-badge ${tierBadgeClass}`}>{planBadge}</span>
+          </div>
+          <div className="provider-account-proxy-row">
+            <ProviderAccountProxyButton platform={'codebuddy'} accountId={account.id} />
           </div>
           {accountTags.length > 0 && (
             <div className="card-tags">
@@ -595,12 +606,14 @@ export function CodebuddyAccountsPage() {
               <button className="action-btn success" onClick={() => handleInjectToVSCode?.(account.id)} disabled={!!injecting} title={t('common.shared.switchAccount', '切换账号')}>
                 {injecting === account.id ? <RefreshCw size={14} className="loading-spinner" /> : <Play size={14} />}
               </button>
-              <button type="button" className="action-btn" title={t('codebuddyCli.launch')} aria-label={t('codebuddyCli.launch')}
-                onClick={() => setCliAccountId(account.id)}><Terminal size={14} /></button>
-              <button className="action-btn" onClick={() => openTagModal(account.id)} title={t('accounts.editTags', '编辑标签')}><Tag size={14} /></button>
               <button className="action-btn" onClick={() => handleRefresh(account.id)} disabled={refreshing === account.id} title={t('common.shared.refreshQuota', '刷新')}><RotateCw size={14} className={refreshing === account.id ? 'loading-spinner' : ''} /></button>
-              <button className="action-btn" onClick={() => handleExportByIds([account.id])} title={t('common.shared.export.title', '导出')}><Upload size={14} /></button>
-              <button className="action-btn danger" onClick={() => handleDelete(account.id)} title={t('common.delete', '删除')}><Trash2 size={14} /></button>
+              <ResponsiveDisclosure variant="row">
+                <button type="button" className="action-btn" title={t('codebuddyCli.launch')} aria-label={t('codebuddyCli.launch')}
+                  onClick={() => setCliAccountId(account.id)}><Terminal size={14} /></button>
+                <button className="action-btn" onClick={() => openTagModal(account.id)} title={t('accounts.editTags', '编辑标签')}><Tag size={14} /></button>
+                <button className="action-btn" onClick={() => handleExportByIds([account.id])} title={t('common.shared.export.title', '导出')}><Upload size={14} /></button>
+                <button className="action-btn danger" onClick={() => handleDelete(account.id)} title={t('common.delete', '删除')}><Trash2 size={14} /></button>
+              </ResponsiveDisclosure>
             </div>
           </td>
         </tr>
@@ -649,7 +662,7 @@ export function CodebuddyAccountsPage() {
         </div>
       )}
 
-      <div className="toolbar">
+      <AccountOverviewToolbar>
         <div className="toolbar-left">
           <div className="search-box">
             <Search size={16} className="search-icon" />
@@ -659,85 +672,90 @@ export function CodebuddyAccountsPage() {
             <button className={`view-btn ${viewMode === 'list' ? 'active' : ''}`} onClick={() => setViewMode('list')} title={t('common.shared.view.list', '列表视图')}><List size={16} /></button>
             <button className={`view-btn ${viewMode === 'grid' ? 'active' : ''}`} onClick={() => setViewMode('grid')} title={t('common.shared.view.grid', '卡片视图')}><LayoutGrid size={16} /></button>
           </div>
-          <MultiSelectFilterDropdown
-            options={tierFilterOptions}
-            selectedValues={filterTypes}
-            allLabel={t('common.shared.filter.all', '全部 ({{count}})', { count: tierSummary.all })}
-            filterLabel={t('common.shared.filterLabel', '筛选')}
-            clearLabel={t('accounts.clearFilter', '清空筛选')}
-            emptyLabel={t('common.none', '暂无')}
-            ariaLabel={t('common.shared.filterLabel', '筛选')}
-            onToggleValue={toggleFilterTypeValue}
-            onClear={clearFilterTypes}
-          />
-          <div className="tag-filter" ref={tagFilterRef}>
-            <button type="button" className={`tag-filter-btn ${tagFilter.length > 0 ? 'active' : ''}`} onClick={() => setShowTagFilter((prev) => !prev)}>
-              <Tag size={14} />
-              {tagFilter.length > 0 ? `${t('accounts.filterTagsCount', '标签')}(${tagFilter.length})` : t('accounts.filterTags', '标签筛选')}
-            </button>
-            {showTagFilter && (
-              <div
-                ref={page.tagFilterPanelRef}
-                className={`tag-filter-panel ${page.tagFilterPanelPlacement === 'top' ? 'open-top' : ''}`}
-              >
-                {availableTags.length === 0 ? (
-                  <div className="tag-filter-empty">{t('accounts.noAvailableTags', '暂无可用标签')}</div>
-                ) : (
-                  <>
-                    <div className="tag-filter-header">
-                      <label className="group-toggle"><input type="checkbox" checked={groupByTag} onChange={() => setGroupByTag(!groupByTag)} /> {t('accounts.groupByTag', '按标签分组')}</label>
-                    </div>
-                    <div className="tag-filter-list" style={page.tagFilterScrollContainerStyle}>
-                      {availableTags.map((tag) => (
-                        <label key={tag} className="tag-filter-item">
-                          <input type="checkbox" checked={tagFilter.includes(tag)} onChange={() => toggleTagFilterValue(tag)} />
-                          <span>{tag}</span>
-                        </label>
-                      ))}
-                    </div>
-                    <div className="tag-filter-actions">
-                      <button
-                        type="button"
-                        className="tag-filter-action-btn"
-                        disabled={availableTags.every((tag) => tagFilter.includes(tag))}
-                        onClick={() => availableTags.forEach((tag) => { if (!tagFilter.includes(tag)) toggleTagFilterValue(tag); })}
-                      >
-                        {t('common.selectAll', '全选')}
-                      </button>
-                      {tagFilter.length > 0 && (
-                        <button type="button" className="tag-filter-clear" onClick={clearTagFilter}>
-                          {t('common.shared.clear', '清除')}
+          <ResponsiveDisclosure variant="filters" label={(filterTypes.length + tagFilter.length) ? t('common.activeFilters', { count: filterTypes.length + tagFilter.length }) : t('accounts.filterLabel')} showLabel>
+            <MultiSelectFilterDropdown
+              options={tierFilterOptions}
+              selectedValues={filterTypes}
+              allLabel={t('common.shared.filter.all', '全部 ({{count}})', { count: tierSummary.all })}
+              filterLabel={t('common.shared.filterLabel', '筛选')}
+              clearLabel={t('accounts.clearFilter', '清空筛选')}
+              emptyLabel={t('common.none', '暂无')}
+              ariaLabel={t('common.shared.filterLabel', '筛选')}
+              onToggleValue={toggleFilterTypeValue}
+              onClear={clearFilterTypes}
+            />
+            <div className="tag-filter" ref={tagFilterRef}>
+              <button type="button" className={`tag-filter-btn ${tagFilter.length > 0 ? 'active' : ''}`} onClick={() => setShowTagFilter((prev) => !prev)}>
+                <Tag size={14} />
+                {tagFilter.length > 0 ? `${t('accounts.filterTagsCount', '标签')}(${tagFilter.length})` : t('accounts.filterTags', '标签筛选')}
+              </button>
+              {showTagFilter && (
+                <div
+                  ref={page.tagFilterPanelRef}
+                  className={`tag-filter-panel ${page.tagFilterPanelPlacement === 'top' ? 'open-top' : ''}`}
+                >
+                  {availableTags.length === 0 ? (
+                    <div className="tag-filter-empty">{t('accounts.noAvailableTags', '暂无可用标签')}</div>
+                  ) : (
+                    <>
+                      <div className="tag-filter-header">
+                        <label className="group-toggle"><input type="checkbox" checked={groupByTag} onChange={() => setGroupByTag(!groupByTag)} /> {t('accounts.groupByTag', '按标签分组')}</label>
+                      </div>
+                      <div className="tag-filter-list" style={page.tagFilterScrollContainerStyle}>
+                        {availableTags.map((tag) => (
+                          <label key={tag} className="tag-filter-item">
+                            <input type="checkbox" checked={tagFilter.includes(tag)} onChange={() => toggleTagFilterValue(tag)} />
+                            <span>{tag}</span>
+                          </label>
+                        ))}
+                      </div>
+                      <div className="tag-filter-actions">
+                        <button
+                          type="button"
+                          className="tag-filter-action-btn"
+                          disabled={availableTags.every((tag) => tagFilter.includes(tag))}
+                          onClick={() => availableTags.forEach((tag) => { if (!tagFilter.includes(tag)) toggleTagFilterValue(tag); })}
+                        >
+                          {t('common.selectAll', '全选')}
                         </button>
-                      )}
-                    </div>
-                  </>
-                )}
-              </div>
-            )}
-          </div>
+                        {tagFilter.length > 0 && (
+                          <button type="button" className="tag-filter-clear" onClick={clearTagFilter}>
+                            {t('common.shared.clear', '清除')}
+                          </button>
+                        )}
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+          </ResponsiveDisclosure>
         </div>
         <div className="toolbar-right">
           <button className="btn btn-primary icon-only" onClick={() => openAddModal('oauth')} title={t('common.shared.addAccount', '添加账号')}><Plus size={14} /></button>
           <button className="btn btn-secondary icon-only" onClick={handleRefreshAll} disabled={refreshingAll || accounts.length === 0} title={t('common.shared.refreshAll', '刷新全部')}>
             <RefreshCw size={14} className={refreshingAll ? 'loading-spinner' : ''} />
           </button>
-          <button className="btn btn-secondary icon-only" onClick={togglePrivacyMode}
-            title={privacyModeEnabled ? t('privacy.showSensitive', '显示邮箱') : t('privacy.hideSensitive', '隐藏邮箱')}>
-            {privacyModeEnabled ? <EyeOff size={14} /> : <Eye size={14} />}
-          </button>
-          <button className="btn btn-secondary icon-only" onClick={() => openAddModal('token')} disabled={importing} title={t('common.shared.import.label', '导入')}><Download size={14} /></button>
-          <button className="btn btn-secondary export-btn icon-only" onClick={() => void handleExport(filteredIds)} disabled={exporting || filteredIds.length === 0}
-            title={exportSelectionCount > 0 ? `${t('common.shared.export.title', '导出')} (${exportSelectionCount})` : t('common.shared.export.title', '导出')}>
-            <Upload size={14} />
-          </button>
-          <QuickSettingsPopover type="codebuddy" />
+          <ResponsiveDisclosure>
+            <button className="btn btn-secondary icon-only" onClick={togglePrivacyMode}
+              title={privacyModeEnabled ? t('privacy.showSensitive', '显示邮箱') : t('privacy.hideSensitive', '隐藏邮箱')}>
+              {privacyModeEnabled ? <EyeOff size={14} /> : <Eye size={14} />}
+            </button>
+            <button className="btn btn-secondary icon-only" onClick={() => openAddModal('token')} disabled={importing} title={t('common.shared.import.label', '导入')}><Download size={14} /></button>
+            <button className="btn btn-secondary export-btn icon-only" onClick={() => void handleExport(filteredIds)} disabled={exporting || filteredIds.length === 0}
+              title={exportSelectionCount > 0 ? `${t('common.shared.export.title', '导出')} (${exportSelectionCount})` : t('common.shared.export.title', '导出')}>
+              <Upload size={14} />
+            </button>
+            <QuickSettingsPopover type="codebuddy" />
+          </ResponsiveDisclosure>
         </div>
-      </div>
+      </AccountOverviewToolbar>
 
       {(accounts.length > 0 || grouping.groups.length > 0) && (
         <AccountSelectionToolbar
           selectedCount={selected.size}
           allSelected={isAllPaginatedSelected}
+          hasSelectedInScope={paginatedIds.some((id) => selected.has(id))}
           disabled={paginatedIds.length === 0}
           onToggleSelectAll={() => toggleSelectAll(paginatedIds)}
           onClearSelection={() => toggleSelectAll(Array.from(selected))}
@@ -913,13 +931,7 @@ export function CodebuddyAccountsPage() {
                           })}
                         </p>
                       )}
-                      <button
-                        className="btn btn-primary btn-full"
-                        onClick={handleOpenOauthUrl}
-                      >
-                        <Globe size={16} />
-                        {t('common.shared.oauth.openBrowser', '在浏览器中打开')}
-                      </button>
+                      <ExternalAuthorizationAction platform="codebuddy" url={oauthUrl} />
                       {oauthPolling && (
                         <div className="add-status loading">
                           <RefreshCw size={16} className="loading-spinner" />

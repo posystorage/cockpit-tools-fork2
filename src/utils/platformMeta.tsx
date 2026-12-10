@@ -3,6 +3,7 @@ import { TFunction } from 'i18next';
 import { PlatformId } from '../types/platform';
 import { AntigravityIcon } from '../components/icons/AntigravityIcon';
 import { AntigravityIdeIcon } from '../components/icons/AntigravityIdeIcon';
+import { GeminiIcon } from '../components/icons/GeminiIcon';
 import { CodexIcon } from '../components/icons/CodexIcon';
 import { ClaudeIcon } from '../components/icons/ClaudeIcon';
 import { WindsurfIcon } from '../components/icons/WindsurfIcon';
@@ -18,12 +19,15 @@ import { MinimaxCodeIcon } from '../components/icons/MinimaxCodeIcon';
 import { ZedIcon } from '../components/icons/ZedIcon';
 import { ZcodeIcon } from '../components/icons/ZcodeIcon';
 import { T3CodeIcon } from '../components/icons/T3CodeIcon';
+import { OrcaIcon } from '../components/icons/OrcaIcon';
 export function getPlatformLabel(platformId: PlatformId, _t: TFunction): string {
   switch (platformId) {
     case 'antigravity':
       return 'Antigravity';
     case 'antigravity_ide':
       return 'Antigravity IDE';
+    case 'gemini_desktop':
+      return _t('nav.gemini');
     case 'codex':
       return 'Codex';
     case 'codex_api_service':
@@ -54,6 +58,8 @@ export function getPlatformLabel(platformId: PlatformId, _t: TFunction): string 
       return 'ZCode';
     case 't3code':
       return 'T3 Code';
+    case 'orca':
+      return 'Orca';
     case 'trae':
       return _t('nav.trae', 'Trae');
     case 'trae_solo':
@@ -79,6 +85,8 @@ export function renderPlatformIcon(platformId: PlatformId, size = 20): ReactNode
       return <AntigravityIcon style={{ width: size, height: size }} />;
     case 'antigravity_ide':
       return <AntigravityIdeIcon style={{ width: size, height: size }} />;
+    case 'gemini_desktop':
+      return <GeminiIcon size={size} />;
     case 'codex':
       return <CodexIcon size={size} />;
     case 'codex_api_service':
@@ -109,6 +117,8 @@ export function renderPlatformIcon(platformId: PlatformId, size = 20): ReactNode
       return <ZcodeIcon size={size} />;
     case 't3code':
       return <T3CodeIcon size={size} />;
+    case 'orca':
+      return <OrcaIcon size={size} />;
     case 'trae':
       return <TraeIcon style={{ width: size, height: size }} />;
     case 'trae_solo':

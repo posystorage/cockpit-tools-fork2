@@ -219,8 +219,32 @@ async fn start(options: Options) -> Running {
                         }});
                         socket.send(Message::Text(event.to_string().into())).await.unwrap();
                         json!(true)
-                    } else if expression == "window.__cockpitQuotaState.install()" {
-                        json!({"ok":!options.live_plan_invalid,"reason":"quota-http-boundary-unavailable"})
+                    } else if expression == "window.__cockpitQuotaCompat.prepareLiveQuotaGate()" {
+                        if options.current_layout {
+                            json!({"ok":false,"reason":"quota-restart-required"})
+                        } else if options.live_rspack {
+                            let locations: Vec<_> = ["543778", "634303"].into_iter().map(|chunk| {
+                                json!({
+                                    "url":format!("app://-/assets/async/{chunk}.abc123.js"),
+                                    "lineNumber":12,"columnNumber":34,
+                                    "hardVariable":"Ct","guardVariable":"vn",
+                                    "host":"h","thread":"t","provider":"p",
+                                    "props":"a","scope":"s","settings":"c"
+                                })
+                            }).collect();
+                            json!({"ok":true,"rspackPlans":locations})
+                        } else {
+                            json!({"ok":true,"plan":{
+                                "url":if options.live_plan_invalid { "https://example.test/assets/app-primary-mock.js" } else { "app://-/assets/app-primary-mock.js" },
+                                "lineNumber":12,"columnNumber":34,"hardVariable":"Ct","guardVariable":"vn",
+                                "bannerLocations":[
+                                    {"url":FIXTURE_URL,"lineNumber":14,"columnNumber":1,"usageVariable":"u"},
+                                    {"url":FIXTURE_URL,"lineNumber":15,"columnNumber":1,"usageVariable":"v"}
+                                ]
+                            }})
+                        }
+                    } else if expression.starts_with("window.__cockpitQuotaCompat.installLiveQuotaGuard(") {
+                        json!({"ok":true})
                     } else if expression == "window.__cockpitServiceRspack.verifyRequestedDocument()" {
                         json!({"ok":true,"predictions":{"ok":true}})
                     } else if let Some(nonce) = argument(expression, "prepareHandoff") {

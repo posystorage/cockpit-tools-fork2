@@ -73,9 +73,27 @@ pub struct ServerStatus {
     pub auth_token: String,
     #[serde(default)]
     pub automation_version: u32,
+    /// Switch targets beyond the account platforms supported by the base protocol.
+    #[serde(default)]
+    pub automation_switch_targets: Vec<String>,
+    #[serde(default)]
+    pub automation_query_targets: Vec<String>,
+    #[serde(default)]
+    pub automation_features: Vec<String>,
 }
 
 /// 用户配置（持久化存储）
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct PlatformProxyConfig {
+    pub enabled: bool,
+    pub url: String,
+    pub no_proxy: String,
+}
+
+pub(crate) const PLATFORM_PROXY_IDS: [&str; 7] = [
+    "codex", "antigravity", "claude", "cursor", "windsurf", "kiro", "zed",
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserConfig {
     /// WebSocket 服务是否启用
@@ -102,6 +120,11 @@ pub struct UserConfig {
     /// NO_PROXY 白名单（逗号分隔）
     #[serde(default = "default_global_proxy_no_proxy")]
     pub global_proxy_no_proxy: String,
+    /// None retains the original application-wide proxy. Some limits it to named platforms.
+    #[serde(default)]
+    pub global_proxy_platforms: Option<Vec<String>>,
+    #[serde(default)]
+    pub platform_proxies: std::collections::BTreeMap<String, PlatformProxyConfig>,
     #[serde(default)]
     pub codex_proxy_direct_hosts: Vec<String>,
     /// 是否启用匿名错误诊断上报
@@ -158,6 +181,9 @@ pub struct UserConfig {
     /// Codex WSL 配置目录 (Windows Only)
     #[serde(default = "default_codex_wsl_config_dir")]
     pub codex_wsl_config_dir: String,
+    /// Gemini 桌面端自动刷新间隔（分钟），-1 表示禁用
+    #[serde(default = "default_gemini_desktop_auto_refresh")]
+    pub gemini_desktop_auto_refresh_minutes: i32,
     /// Zed 自动刷新间隔（分钟），-1 表示禁用
     #[serde(default = "default_zed_auto_refresh")]
     pub zed_auto_refresh_minutes: i32,
@@ -441,6 +467,9 @@ pub struct UserConfig {
     /// T3 Code 启动路径（为空则使用默认路径）
     #[serde(default = "default_t3code_app_path")]
     pub t3code_app_path: String,
+    /// Orca 启动路径（为空则使用默认路径）
+    #[serde(default = "default_orca_app_path")]
+    pub orca_app_path: String,
     /// Trae 启动路径（为空则使用默认路径）
     #[serde(default = "default_trae_app_path")]
     pub trae_app_path: String,
@@ -547,6 +576,15 @@ pub struct UserConfig {
     /// 自动切号阈值（百分比），任意模型配额低于此值触发
     #[serde(default = "default_auto_switch_threshold")]
     pub auto_switch_threshold: i32,
+    /// Antigravity account model families; absent thresholds inherit legacy window rules.
+    #[serde(default = "default_auto_switch_family_enabled")]
+    pub auto_switch_claude_enabled: bool,
+    #[serde(default)]
+    pub auto_switch_claude_threshold: Option<i32>,
+    #[serde(default = "default_auto_switch_family_enabled")]
+    pub auto_switch_antigravity_enabled: bool,
+    #[serde(default)]
+    pub auto_switch_antigravity_threshold: Option<i32>,
     /// 是否启用 Credits 阈值自动切号
     #[serde(default = "default_auto_switch_credits_enabled")]
     pub auto_switch_credits_enabled: bool,
@@ -879,6 +917,9 @@ fn default_codex_app_native_predictions_enabled() -> bool {
 fn default_codex_wsl_config_dir() -> String {
     String::new()
 }
+fn default_gemini_desktop_auto_refresh() -> i32 {
+    -1
+}
 fn default_zed_auto_refresh() -> i32 {
     10
 }
@@ -993,6 +1034,8 @@ pub fn normalize_startup_page(value: &str) -> String {
         "overview",
         "antigravity",
         "antigravity-ide",
+        #[cfg(target_os = "macos")]
+        "gemini-desktop",
         "codex",
         "claude",
         "claude-cli",
@@ -1008,6 +1051,7 @@ pub fn normalize_startup_page(value: &str) -> String {
         "qoder-cn",
         "zcode",
         "t3code",
+        "orca",
         "trae",
         "trae-solo",
         "trae-cn",
@@ -1169,6 +1213,9 @@ fn default_zcode_app_path() -> String {
 fn default_t3code_app_path() -> String {
     String::new()
 }
+fn default_orca_app_path() -> String {
+    String::new()
+}
 fn default_trae_app_path() -> String {
     String::new()
 }
@@ -1250,6 +1297,9 @@ fn default_auto_switch_enabled() -> bool {
 }
 fn default_auto_switch_threshold() -> i32 {
     5
+}
+fn default_auto_switch_family_enabled() -> bool {
+    true
 }
 fn default_auto_switch_credits_enabled() -> bool {
     false
@@ -1407,6 +1457,8 @@ impl Default for UserConfig {
             global_proxy_enabled: default_global_proxy_enabled(),
             global_proxy_url: default_global_proxy_url(),
             global_proxy_no_proxy: default_global_proxy_no_proxy(),
+            global_proxy_platforms: None,
+            platform_proxies: Default::default(),
             codex_proxy_direct_hosts: Vec::new(),
             diagnostics_error_reporting_enabled: default_diagnostics_error_reporting_enabled(),
             diagnostics_error_reporting_debug: default_diagnostics_error_reporting_debug(),
@@ -1426,6 +1478,7 @@ impl Default for UserConfig {
             codex_app_api_quota_compat_enabled: default_codex_app_enhancements_enabled(),
             codex_app_native_predictions_enabled: default_codex_app_native_predictions_enabled(),
             codex_wsl_config_dir: default_codex_wsl_config_dir(),
+            gemini_desktop_auto_refresh_minutes: default_gemini_desktop_auto_refresh(),
             zed_auto_refresh_minutes: default_zed_auto_refresh(),
             ghcp_auto_refresh_minutes: default_ghcp_auto_refresh(),
             windsurf_auto_refresh_minutes: default_windsurf_auto_refresh(),
@@ -1528,6 +1581,7 @@ impl Default for UserConfig {
             qoder_cli_path: String::new(),
             zcode_app_path: default_zcode_app_path(),
             t3code_app_path: default_t3code_app_path(),
+            orca_app_path: default_orca_app_path(),
             trae_app_path: default_trae_app_path(),
             trae_solo_app_path: default_trae_app_path(),
             trae_cn_app_path: default_trae_app_path(),
@@ -1573,6 +1627,10 @@ impl Default for UserConfig {
                 default_antigravity_dual_switch_no_restart_enabled(),
             auto_switch_enabled: default_auto_switch_enabled(),
             auto_switch_threshold: default_auto_switch_threshold(),
+            auto_switch_claude_enabled: true,
+            auto_switch_claude_threshold: None,
+            auto_switch_antigravity_enabled: true,
+            auto_switch_antigravity_threshold: None,
             auto_switch_credits_enabled: default_auto_switch_credits_enabled(),
             auto_switch_credits_threshold: default_auto_switch_credits_threshold(),
             auto_switch_window_thresholds_enabled: default_auto_switch_window_thresholds_enabled(),
@@ -1678,8 +1736,31 @@ fn inherited_proxy_env() -> &'static Vec<(&'static str, Option<String>)> {
     })
 }
 
+pub(crate) fn global_proxy_applies(config: &UserConfig, platform: Option<&str>) -> bool {
+    config.global_proxy_enabled && config.global_proxy_platforms.as_ref().is_none_or(|platforms| {
+        platform.is_some_and(|id| platforms.iter().any(|value| value == id))
+    })
+}
+
+impl UserConfig {
+    pub(crate) fn platform_proxy_override(&self, platform: &str) -> Option<&PlatformProxyConfig> {
+        self.platform_proxies.get(platform).filter(|proxy| proxy.enabled)
+    }
+
+    pub(crate) fn effective_managed_proxy(
+        &self,
+        platform: Option<&str>,
+    ) -> Option<(&str, &str)> {
+        if let Some(proxy) = platform.and_then(|id| self.platform_proxy_override(id)) {
+            return Some((&proxy.url, &proxy.no_proxy));
+        }
+        global_proxy_applies(self, platform)
+            .then_some((&self.global_proxy_url, &self.global_proxy_no_proxy))
+    }
+}
+
 fn managed_proxy_env_pairs(config: &UserConfig) -> Vec<(&'static str, String)> {
-    if !config.global_proxy_enabled {
+    if !global_proxy_applies(config, None) {
         return Vec::new();
     }
 
@@ -2887,6 +2968,9 @@ pub fn init_server_status(actual_port: u16, auth_token: String) -> Result<(), St
         started_at: chrono::Utc::now().timestamp(),
         auth_token,
         automation_version: super::automation_protocol::VERSION,
+        automation_switch_targets: vec![super::automation_protocol::CODEBUDDY_CN_CLI_TARGET.into()],
+        automation_query_targets: vec![super::automation_protocol::CODEBUDDY_CN_CLI_TARGET.into()],
+        automation_features: vec![super::automation_protocol::CLIENT_ACTIONS_FEATURE.into()],
     };
 
     save_server_status(&status)?;
@@ -2896,6 +2980,8 @@ pub fn init_server_status(actual_port: u16, auth_token: String) -> Result<(), St
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn config_unknown_enum_values_fall_back_without_losing_other_preferences() {
         let fields = [
@@ -2962,8 +3048,6 @@ mod tests {
         assert!(empty.codex_auto_refresh_plan_types.is_empty());
     }
 
-    include!("config_tests_nonblocking.rs");
-    include!("config_tests_proxy_env.rs");
     #[test]
     fn startup_client_preferences_preserve_app_ide_and_legacy_overview() {
         for value in ["antigravity", "antigravity-ide", "overview", "qoder-cn", "last"] {

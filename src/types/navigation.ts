@@ -1,8 +1,11 @@
+import { isPlatformAvailable } from './platform';
+
 export type Page =
   | 'dashboard'
   | 'manual'
   | 'api-relay'
   | 'overview'
+  | 'gemini-desktop'
   | 'antigravity-usage'
   | 'codex'
   | 'claude'
@@ -20,6 +23,7 @@ export type Page =
   | 'qoder-cn'
   | 'zcode'
   | 't3code'
+  | 'orca'
   | 'trae'
   | 'trae-solo'
   | 'trae-cn'
@@ -32,6 +36,7 @@ export type Page =
   | 'accounts'
   | 'wakeup'
   | 'verification'
+  | 'proxy-management'
   | '2fa'
   | 'settings';
 
@@ -41,6 +46,7 @@ export const MAIN_WINDOW_NAVIGABLE_PAGES: readonly Page[] = [
   'manual',
   'api-relay',
   'overview',
+  'gemini-desktop',
   'antigravity-usage',
   'codex',
   'claude',
@@ -58,6 +64,7 @@ export const MAIN_WINDOW_NAVIGABLE_PAGES: readonly Page[] = [
   'qoder-cn',
   'zcode',
   't3code',
+  'orca',
   'trae',
   'trae-solo',
   'trae-cn',
@@ -65,9 +72,14 @@ export const MAIN_WINDOW_NAVIGABLE_PAGES: readonly Page[] = [
   'workbuddy',
   'workbuddy_ai',
   'minimaxcode',
+  'proxy-management',
   'settings',
 ] as const;
 
 export function isMainWindowNavigablePage(page: string): page is Page {
-  return (MAIN_WINDOW_NAVIGABLE_PAGES as readonly string[]).includes(page);
+  return isPageAvailable(page) && (MAIN_WINDOW_NAVIGABLE_PAGES as readonly string[]).includes(page);
+}
+
+export function isPageAvailable(page: string): boolean {
+  return page !== 'gemini-desktop' || isPlatformAvailable('gemini_desktop');
 }

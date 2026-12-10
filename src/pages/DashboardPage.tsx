@@ -1,3 +1,6 @@
+import { AntigravityLaunchDialog } from '../components/AntigravityLaunchDialog';
+import { AntigravityQuotaForecast } from '../components/antigravity/AntigravityQuotaForecast';
+import * as antigravityLaunchService from '../services/accountService';
 import {
   getRecommendedCodebuddyAccount,
   getRecommendedCodebuddyCnAccount,
@@ -8,7 +11,7 @@ import {
 import { useWorkbuddyAiAccountStore } from '../stores/useWorkbuddyAiAccountStore';
 import { resolveCodexAccountDisplayName } from "../utils/codexAccountDisplayName";
 import { codexWakeupResultLabel, useCodexAccountWakeupResults } from '../hooks/useCodexAccountWakeupResults';
-import React, { useCallback, useMemo } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useAccountStore } from '../stores/useAccountStore';
 import { useCodexAccountStore } from '../stores/useCodexAccountStore';
@@ -44,16 +47,20 @@ import { Users, CheckCircle2, Sparkles, RotateCw, Play, Tag, ChevronDown, EyeOff
 import { TagEditModal } from '../components/TagEditModal';
 import { Account } from '../types/account';
 import {
+  resolveEffectiveAntigravityQuota,
+  scheduleNextAntigravityQuotaReset,
+} from '../utils/antigravityQuotaReset';
+import {
   CodebuddyAccount,
   getCodebuddyQuotaCategoryGroups,
 } from '../types/codebuddy';
 import type { QoderAccount } from '../types/qoder';
 import type { ZcodeAccount } from '../types/zcode';
 import { T3codeDashboardCard } from '../components/t3code/T3codeDashboardCard';
+import { OrcaDashboardCard } from '../components/orca/OrcaDashboardCard';
 import {
   TraeAccount,
   getTraeAccountPlatformId,
-  getTraeUsage,
 } from '../types/trae';
 import {
   WorkbuddyAccount,
@@ -72,9 +79,11 @@ import {
   isKiroAccountBanned,
 } from '../types/kiro';
 import { CursorAccount, getCursorUsage } from '../types/cursor';
+import { GeminiDashboardAccountContent, GeminiDashboardCard } from '../components/gemini/GeminiDashboardCard';
+import { useGeminiAccountStore } from '../stores/useGeminiAccountStore';
 import { GrokAccount, getGrokUsage } from '../types/grok';
 import { ClaudeAccount } from '../types/claude';
-import { ZedAccount, getZedUsage } from '../types/zed';
+import { ZedAccount } from '../types/zed';
 import {
   isCodexApiKeyAccount,
   isCodexChatCompletionsApiKeyAccount,
@@ -96,7 +105,7 @@ import { CodebuddyIcon } from '../components/icons/CodebuddyIcon';
 import { ZcodeIcon } from '../components/icons/ZcodeIcon';
 import { WorkbuddyIcon } from '../components/icons/WorkbuddyIcon';
 import { MinimaxCodeIcon } from '../components/icons/MinimaxCodeIcon';
-import { isAccountPlatform, PlatformId, PLATFORM_PAGE_MAP } from '../types/platform';
+import { isAccountPlatform, isPlatformAvailable, PlatformId, PLATFORM_PAGE_MAP } from '../types/platform';
 import { getPlatformLabel, renderPlatformIcon } from '../utils/platformMeta';
 import { useAntigravityRuntimeTarget } from '../hooks/useAntigravityRuntimeTarget';
 import { ManualHelpIconButton } from '../components/ManualHelpIconButton';
@@ -136,146 +145,22 @@ import * as traeService from '../services/traeService';
 import type { TraePlatformId } from '../services/traeService';
 import { DashboardAllAccounts, dashboardAccountCards } from './DashboardAllAccounts';
 import { prefetchDashboardAccounts } from './dashboardAccountPrefetch';
+import {
+  buildEmptyTraeCurrentIdsByPlatform,
+  getZedRecommendationScore,
+  isTraeSuitePlatform,
+  normalizeDashboardCardPlatformId,
+  pickRecommendedTraeAccount,
+  resolveDashboardCodexApiUsageMode,
+  resolveDashboardCurrentAccount,
+  toFiniteNumber,
+  TRAE_SUITE_DASHBOARD_PLATFORM_IDS,
+} from './dashboardAccountHelpers';
 
 interface DashboardPageProps {
   onNavigate: (page: Page) => void;
   onOpenPlatformLayout: () => void;
   onEasterEggTriggerClick: () => void;
-}
-
-function normalizeDashboardCardPlatformId(platformId: PlatformId): PlatformId {
-  return platformId === 'antigravity_ide' ? 'antigravity' : platformId;
-}
-
-function isTraeSuitePlatform(platformId: PlatformId): boolean {
-  return (
-    platformId === 'trae' ||
-    platformId === 'trae_solo' ||
-    platformId === 'trae_cn' ||
-    platformId === 'trae_solo_cn'
-  );
-}
-
-const TRAE_SUITE_DASHBOARD_PLATFORM_IDS: TraePlatformId[] = [
-  'trae',
-  'trae_solo',
-  'trae_cn',
-  'trae_solo_cn',
-];
-
-function buildEmptyTraeCurrentIdsByPlatform(): Record<TraePlatformId, string | null> {
-  return {
-    trae: null,
-    trae_solo: null,
-    trae_cn: null,
-    trae_solo_cn: null,
-  };
-}
-
-function pickRecommendedTraeAccount(accounts: TraeAccount[], currentId?: string | null): TraeAccount | null {
-  if (accounts.length <= 1) return null;
-  const others = accounts.filter((account) => account.id !== currentId);
-  if (others.length === 0) return null;
-
-  const getScore = (account: TraeAccount) => {
-    const usage = getTraeUsage(account);
-    const usedPercent = usage.usedPercent ?? 101;
-    return {
-      remaining: 100 - usedPercent,
-      freshness: account.last_used || account.created_at || 0,
-    };
-  };
-
-  return others.reduce((best, candidate) => {
-    const bestScore = getScore(best);
-    const candidateScore = getScore(candidate);
-    if (candidateScore.remaining !== bestScore.remaining) {
-      return candidateScore.remaining > bestScore.remaining ? candidate : best;
-    }
-    return candidateScore.freshness > bestScore.freshness ? candidate : best;
-  });
-}
-
-function toFiniteNumber(value: number | null | undefined): number | null {
-  return typeof value === 'number' && Number.isFinite(value) ? value : null;
-}
-
-function resolveDashboardCodexApiUsageMode(
-  summary?: ModelProviderUsageSummary | null,
-): 'new_api' | 'sub2api' | 'deepseek' | null {
-  if (!summary) return null;
-  if (
-    summary.mode === 'new_api' ||
-    summary.mode === 'sub2api' ||
-    summary.mode === 'deepseek'
-  ) {
-    return summary.mode;
-  }
-  if (
-    typeof summary.todayRequests === 'number' ||
-    typeof summary.todayTotalTokens === 'number'
-  ) {
-    return 'sub2api';
-  }
-  const detailKeys = new Set((summary.details ?? []).map((item) => item.key));
-  if (
-    detailKeys.has('todayRequests') ||
-    detailKeys.has('todayTokens') ||
-    detailKeys.has('remaining')
-  ) {
-    return 'sub2api';
-  }
-  if (
-    detailKeys.has('totalGranted') ||
-    detailKeys.has('totalAvailable') ||
-    detailKeys.has('expiresAt')
-  ) {
-    return 'new_api';
-  }
-  return null;
-}
-
-function resolveDashboardCurrentAccount<T extends { id: string }>(
-  accounts: T[],
-  currentId: string | null | undefined,
-  currentAccount?: T | null,
-): T | null {
-  const normalizedCurrentId = currentId?.trim();
-  if (normalizedCurrentId) {
-    const matched = accounts.find((account) => account.id === normalizedCurrentId);
-    if (matched) return matched;
-    if (currentAccount?.id === normalizedCurrentId) return currentAccount;
-  }
-  return accounts[0] ?? null;
-}
-
-function getZedRecommendationScore(account: ZedAccount): { remainingPercent: number; freshness: number } {
-  const usage = getZedUsage(account);
-  const remainingValues: number[] = [];
-
-  if (
-    usage.remainingCompletions != null &&
-    usage.totalCompletions != null &&
-    usage.totalCompletions > 0
-  ) {
-    remainingValues.push((usage.remainingCompletions / usage.totalCompletions) * 100);
-  }
-
-  if (
-    usage.remainingChat != null &&
-    usage.totalChat != null &&
-    usage.totalChat > 0
-  ) {
-    remainingValues.push((usage.remainingChat / usage.totalChat) * 100);
-  }
-
-  return {
-    remainingPercent:
-      remainingValues.length > 0
-        ? remainingValues.reduce((sum, value) => sum + value, 0) / remainingValues.length
-        : -1,
-    freshness: account.last_used || account.created_at || 0,
-  };
 }
 
 interface DashboardCardCollapseState {
@@ -422,6 +307,7 @@ export function DashboardPage({
     result.splice(insertIndex, 0, API_RELAY_LAYOUT_ENTRY_ID);
     return result;
   }, [apiRelayDashboardEnabled, apiRelayEntryOrder, visibleEntryOrder]);
+  const [launchAgAccount, setLaunchAgAccount] = React.useState<Account | null>(null);
   const [privacyModeEnabled, setPrivacyModeEnabled] = React.useState<boolean>(() =>
     isPrivacyModeEnabledByDefault()
   );
@@ -466,6 +352,11 @@ export function DashboardPage({
     fetchCurrentAccount: fetchAgCurrent
   } = useAccountStore();
   const agCurrent = agCurrentAccountsByTarget[antigravityRuntimeTarget] ?? null;
+  const [agQuotaResetTick, setAgQuotaResetTick] = useState(0);
+  useEffect(
+    () => scheduleNextAntigravityQuotaReset(agAccounts, () => setAgQuotaResetTick((tick) => tick + 1)),
+    [agAccounts, agQuotaResetTick],
+  );
 
   // Codex Data
   const {
@@ -707,11 +598,17 @@ export function DashboardPage({
     return result;
   }, [traeAccounts]);
 
+  const geminiAccounts = useGeminiAccountStore((state) => state.accounts);
+  const geminiAccountCount = geminiAccounts.length;
+  React.useEffect(() => {
+    if (isPlatformAvailable('gemini_desktop')) void useGeminiAccountStore.getState().fetchAccounts();
+  }, []);
+
   // Statistics
   const stats = useMemo(() => {
     return {
       total:
-        agAccounts.length +
+        geminiAccountCount + agAccounts.length +
         codexAccounts.length +
         claudeAccounts.length +
         zedAccounts.length +
@@ -749,7 +646,7 @@ export function DashboardPage({
       workbuddy: workbuddyAccounts.length,
       minimaxcode: minimaxCodeAccounts.length,
     };
-  }, [agAccounts, codexAccounts, claudeAccounts, zedAccounts, githubCopilotAccounts, windsurfAccounts, kiroAccounts, cursorAccounts, grokAccounts, codebuddyAccounts, codebuddyCnAccounts, qoderAccounts, qoderCnAccounts, zcodeAccounts, t3codeAccounts, traeAccounts, traeAccountsByPlatform, workbuddyAccounts, workbuddyAiAccounts, minimaxCodeAccounts]);
+  }, [geminiAccountCount, agAccounts, codexAccounts, claudeAccounts, zedAccounts, githubCopilotAccounts, windsurfAccounts, kiroAccounts, cursorAccounts, grokAccounts, codebuddyAccounts, codebuddyCnAccounts, qoderAccounts, qoderCnAccounts, zcodeAccounts, t3codeAccounts, traeAccounts, traeAccountsByPlatform, workbuddyAccounts, workbuddyAiAccounts, minimaxCodeAccounts]);
 
   const dashboardAvailableTags = useMemo(() => {
     const tagSet = new Set<string>();
@@ -1717,17 +1614,22 @@ export function DashboardPage({
     if (others.length === 0) return null;
 
     return others.reduce((prev, curr) => {
-      // Calculate a score based on quotas
+      // Calculate a score based on effective quotas (including locally restored resets).
       const getScore = (acc: Account) => {
-        if (!acc.quota?.models) return -1;
+        const effectiveQuota = resolveEffectiveAntigravityQuota(
+          acc.quota,
+          Date.now(),
+          Boolean(acc.disabled),
+        );
+        if (!effectiveQuota?.models?.length) return -1;
         // Average percentage of all models
-        const total = acc.quota.models.reduce((sum, m) => sum + m.percentage, 0);
-        return total / acc.quota.models.length;
+        const total = effectiveQuota.models.reduce((sum, m) => sum + m.percentage, 0);
+        return total / effectiveQuota.models.length;
       };
 
       return getScore(curr) > getScore(prev) ? curr : prev;
     });
-  }, [agAccounts, agCurrentAccount?.id]);
+  }, [agAccounts, agCurrentAccount?.id, agQuotaResetTick]);
 
   // Codex Recommendation Logic
   const codexRecommended = useMemo(() => {
@@ -2281,6 +2183,22 @@ export function DashboardPage({
         {extraContent}
 
         <div className="account-mini-actions icon-only-row">
+          <button
+            className="mini-icon-btn"
+            onClick={onSwitch}
+            title={t('dashboard.switch', '切换')}
+            disabled={isSwitching || switchDisabled}
+          >
+            {isSwitching ? <RotateCw size={14} className="loading-spinner" /> : <Play size={14} />}
+          </button>
+          {onRefresh && <button
+            className="mini-icon-btn"
+            onClick={onRefresh}
+            title={t('common.refresh', '刷新')}
+            disabled={isRefreshing || isSwitching}
+          >
+            <RotateCw size={14} className={isRefreshing ? 'loading-spinner' : ''} />
+          </button>}
           {onEditTags && (
             <button
               className="mini-icon-btn"
@@ -2290,22 +2208,6 @@ export function DashboardPage({
               <Tag size={14} />
             </button>
           )}
-          {onRefresh && <button
-            className="mini-icon-btn"
-            onClick={onRefresh}
-            title={t('common.refresh', '刷新')}
-            disabled={isRefreshing || isSwitching}
-          >
-            <RotateCw size={14} className={isRefreshing ? 'loading-spinner' : ''} />
-          </button>}
-          <button
-            className="mini-icon-btn"
-            onClick={onSwitch}
-            title={t('dashboard.switch', '切换')}
-            disabled={isSwitching || switchDisabled}
-          >
-            {isSwitching ? <RotateCw size={14} className="loading-spinner" /> : <Play size={14} />}
-          </button>
         </div>
       </div>
     );
@@ -2360,10 +2262,10 @@ export function DashboardPage({
         <div className="account-mini-actions icon-only-row">
           <button
             className="mini-icon-btn"
-            onClick={() => setTagModalState({ accountId: account.id, platform: 'antigravity', tags: account.tags || [] })}
-            title={t('accounts.editTags', '编辑标签')}
+            onClick={() => setLaunchAgAccount(account)}
+            title={t('dashboard.switch', '切换')}
           >
-            <Tag size={14} />
+            <Play size={14} />
           </button>
           <button
             className="mini-icon-btn"
@@ -2375,10 +2277,10 @@ export function DashboardPage({
           </button>
           <button
             className="mini-icon-btn"
-            onClick={() => switchAgAccount(account.id, antigravityRuntimeTarget)}
-            title={t('dashboard.switch', '切换')}
+            onClick={() => setTagModalState({ accountId: account.id, platform: 'antigravity', tags: account.tags || [] })}
+            title={t('accounts.editTags', '编辑标签')}
           >
-            <Play size={14} />
+            <Tag size={14} />
           </button>
         </div>
       </div>
@@ -2501,6 +2403,13 @@ export function DashboardPage({
           )}
 
           <div className="account-mini-actions icon-only-row">
+            <button
+              className="mini-icon-btn"
+              onClick={() => switchCodexAccount(account.id)}
+              title={t('dashboard.switch', '切换')}
+            >
+              <Play size={14} />
+            </button>
             {showCodexBalance(account) && (!isChatCompletionsApiKey || isDeepSeekAccount(account) || usageSummary?.mode === 'custom') && (
               <button
                 className="mini-icon-btn"
@@ -2511,13 +2420,6 @@ export function DashboardPage({
                 <RotateCw size={14} className={refreshing.has(account.id) || usageState?.loading ? 'loading-spinner' : ''} />
               </button>
             )}
-            <button
-              className="mini-icon-btn"
-              onClick={() => switchCodexAccount(account.id)}
-              title={t('dashboard.switch', '切换')}
-            >
-              <Play size={14} />
-            </button>
           </div>
         </div>
       );
@@ -2799,6 +2701,7 @@ export function DashboardPage({
   const platformCounts: Record<PlatformId, number> = {
     antigravity: stats.antigravity,
     antigravity_ide: stats.antigravity,
+    gemini_desktop: geminiAccountCount,
     codex: stats.codex,
     codex_api_service: 0,
     claude_manager: stats.claude,
@@ -2814,6 +2717,7 @@ export function DashboardPage({
     qoder_cn: stats.qoder_cn,
     zcode: stats.zcode,
     t3code: stats.t3code,
+    orca: 0,
     trae: stats.trae,
     trae_solo: stats.trae_solo,
     trae_cn: stats.trae_cn,
@@ -2864,11 +2768,13 @@ export function DashboardPage({
         defaultPlatformId && entryPlatformIds.includes(defaultPlatformId)
           ? defaultPlatformId
           : entryPlatformIds[0];
-      // Account cards need a real account platform; service-only platforms are skipped.
+      // Account cards need a real account platform or Orca provider aggregator; service-only platforms are skipped.
+      const hasDashboardCard = (candidate: PlatformId) =>
+        isAccountPlatform(candidate) || candidate === 'orca';
       const platformId =
-        preferredPlatformId && isAccountPlatform(preferredPlatformId)
+        preferredPlatformId && hasDashboardCard(preferredPlatformId)
           ? preferredPlatformId
-          : entryPlatformIds.find((candidate) => isAccountPlatform(candidate));
+          : entryPlatformIds.find((candidate) => hasDashboardCard(candidate));
       if (!platformId) {
         continue;
       }
@@ -2912,9 +2818,20 @@ export function DashboardPage({
   );
 
   const renderPlatformCard = (platformId: PlatformId) => {
+    if (platformId === 'orca') {
+      return (
+        <OrcaDashboardCard
+          key={platformId}
+          maskAccountText={maskAccountText}
+          hideCardButton={renderHideCardButton(platformId)}
+          onNavigate={onNavigate}
+        />
+      );
+    }
     if (!isAccountPlatform(platformId)) {
       return null;
     }
+    if (platformId === 'gemini_desktop') return <GeminiDashboardCard key={platformId} onNavigate={onNavigate} maskAccountText={maskAccountText} hideCardButton={renderHideCardButton(platformId)} />;
     if (platformId === 'antigravity') {
       return (
         <div className="main-card antigravity-card" key={platformId}>
@@ -3791,6 +3708,7 @@ export function DashboardPage({
   const allAccountCards = showAllAccounts ? [
     ...dashboardAccountCards(antigravityPlatform, agAccounts, renderAgAccountContent),
     ...dashboardAccountCards('codex', codexAccounts, renderCodexAccountContent),
+    ...dashboardAccountCards('gemini_desktop', geminiAccounts, (account) => <GeminiDashboardAccountContent account={account} maskAccountText={maskAccountText} />),
     ...dashboardAccountCards('claude_manager', claudeAccounts, renderClaudeAccountContent),
     ...dashboardAccountCards('zed', zedAccounts, renderZedAccountContent),
     ...dashboardAccountCards('github-copilot', githubCopilotAccounts, renderGitHubCopilotAccountContent),
@@ -3949,6 +3867,10 @@ export function DashboardPage({
 
       </div>}
 
+      {!showAllAccounts && visibleDashboardCardIds.includes('antigravity') && (
+        <AntigravityQuotaForecast accounts={agAccounts} maskAccountText={maskAccountText} />
+      )}
+
       {showAllAccounts ? (
         <DashboardAllAccounts accounts={allAccountCards} loading={prefetchLoading || agAccountsLoading} />
       ) : (
@@ -3966,6 +3888,25 @@ export function DashboardPage({
           ))}
         </div>
       )}
+
+      {launchAgAccount && <AntigravityLaunchDialog
+        key={launchAgAccount.id}
+        initialClient={antigravityRuntimeTarget}
+        account={{ label: maskAccountText(launchAgAccount.email), badge: null }}
+        onClose={() => setLaunchAgAccount(null)}
+        primaryLabel={() => t('antigravityLaunch.switchAndLaunch')}
+        onLaunch={async (client, options) => {
+          if (client === 'cli') await antigravityLaunchService.switchAntigravityCli(launchAgAccount.id, true, options);
+          else await switchAgAccount(launchAgAccount.id, client, true, true);
+          void useAccountStore.getState().fetchAccounts();
+        }}
+        onSwitchOnly={async (client) => {
+          if (client === 'cli') await antigravityLaunchService.switchAntigravityCli(launchAgAccount.id, false);
+          else await switchAgAccount(launchAgAccount.id, client, false, true);
+          void useAccountStore.getState().fetchAccounts();
+        }}
+        onPrepareCopy={async () => { await antigravityLaunchService.switchAntigravityCli(launchAgAccount.id, false); }}
+      />}
 
       {tagModalState && (
         <TagEditModal

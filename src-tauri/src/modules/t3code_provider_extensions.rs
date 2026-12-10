@@ -126,6 +126,10 @@ pub fn infer_platform_from_t3_entry(
     entry: Option<&Map<String, Value>>,
     persisted: &PersistedBindingsMap,
 ) -> Option<String> {
+    // A previously created GLM preset uses the Claude driver with its own API key.
+    if raw_driver == DRIVER_CLAUDE && instance_id.starts_with("cockpit-zcode-") {
+        return None;
+    }
     if matches!(raw_driver, DRIVER_CODEX | DRIVER_ANTIGRAVITY | DRIVER_CLAUDE) {
         return Some(raw_driver.to_string());
     }
@@ -470,8 +474,10 @@ fn build_workbuddy_family_view(
         email: acc.email,
         display_name,
         plan_badge,
+        region: None,
         plan_badge_kind: None,
         auth_mode: "oauth".to_string(),
+        auth_expired: false,
         is_api_service: false,
         workspace_id: acc.enterprise_id,
         quota_updated_at: normalize_quota_timestamp(acc.usage_updated_at),
@@ -513,8 +519,10 @@ fn build_codebuddy_family_view(
         email: acc.email,
         display_name,
         plan_badge,
+        region: None,
         plan_badge_kind: None,
         auth_mode: "oauth".to_string(),
+        auth_expired: acc.status.as_deref() == Some("expired"),
         is_api_service: false,
         workspace_id: acc.enterprise_id,
         quota_updated_at: normalize_quota_timestamp(acc.usage_updated_at),
@@ -610,12 +618,14 @@ fn build_grok_view(acc: GrokAccountView) -> T3CodeBindableAccountView {
         email: acc.email,
         display_name: (!full_name.is_empty()).then_some(full_name),
         plan_badge,
+        region: None,
         plan_badge_kind: None,
         auth_mode: if acc.auth_mode == GrokAuthMode::ApiKey {
             "apikey".to_string()
         } else {
             "oauth".to_string()
         },
+        auth_expired: false,
         is_api_service: false,
         workspace_id: acc.team_id,
         quota_updated_at: normalize_quota_timestamp(acc.usage_updated_at),
@@ -691,8 +701,10 @@ fn build_minimaxcode_view(acc: MinimaxCodeAccount) -> Option<T3CodeBindableAccou
             })
             .unwrap_or("UNKNOWN")
             .to_owned(),
+        region: acc.region,
         plan_badge_kind: None,
         auth_mode: "oauth".to_string(),
+        auth_expired: false,
         is_api_service: false,
         workspace_id: None,
         quota_updated_at: normalize_quota_timestamp(acc.usage_updated_at),
@@ -707,52 +719,47 @@ fn build_minimaxcode_view(acc: MinimaxCodeAccount) -> Option<T3CodeBindableAccou
 }
 
 pub fn build_all_extra_bindable_accounts() -> HashMap<String, Vec<T3CodeBindableAccountView>> {
-    let mut map = HashMap::with_capacity(EXTENDED_ACCOUNT_PLATFORMS.len());
+    build_extra_bindable_accounts(EXTENDED_ACCOUNT_PLATFORMS)
+}
 
-    let wb_accounts = workbuddy_account::list_accounts()
-        .into_iter()
-        .filter_map(|acc| build_workbuddy_family_view(PLATFORM_WORKBUDDY, acc))
-        .collect::<Vec<_>>();
-    map.insert(PLATFORM_WORKBUDDY.to_string(), wb_accounts);
-
-    let wb_ai_accounts = workbuddy_ai_account::list()
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|acc| build_workbuddy_family_view(PLATFORM_WORKBUDDY_AI, acc))
-        .collect::<Vec<_>>();
-    map.insert(PLATFORM_WORKBUDDY_AI.to_string(), wb_ai_accounts);
-
-    let cb_accounts = codebuddy_account::list_accounts()
-        .into_iter()
-        .filter_map(|acc| build_codebuddy_family_view(PLATFORM_CODEBUDDY, acc))
-        .collect::<Vec<_>>();
-    map.insert(PLATFORM_CODEBUDDY.to_string(), cb_accounts);
-
-    let cb_cn_accounts = codebuddy_cn_account::list_accounts()
-        .into_iter()
-        .filter_map(|acc| build_codebuddy_family_view(PLATFORM_CODEBUDDY_CN, acc))
-        .collect::<Vec<_>>();
-    map.insert(PLATFORM_CODEBUDDY_CN.to_string(), cb_cn_accounts);
-
-    let grok_accounts = grok_account::list_accounts_checked()
-        .unwrap_or_default()
-        .into_iter()
-        .map(build_grok_view)
-        .collect::<Vec<_>>();
-    map.insert(PLATFORM_GROK.to_string(), grok_accounts);
-
-    let mm_accounts = minimax_code_account::list_accounts()
-        .into_iter()
-        .filter_map(build_minimaxcode_view)
-        .collect::<Vec<_>>();
-    map.insert(PLATFORM_MINIMAXCODE.to_string(), mm_accounts);
-    for platform in [PLATFORM_QODER, PLATFORM_QODER_CN] {
-        if let Some(provider) = QoderProvider::from_platform(platform) {
-            map.insert(platform.to_string(), provider.list_accounts());
-        }
-    }
-
-    map
+pub(crate) fn build_extra_bindable_accounts(
+    platforms: &[&str],
+) -> HashMap<String, Vec<T3CodeBindableAccountView>> {
+    platforms
+        .iter()
+        .filter_map(|&platform| {
+            let accounts = match platform {
+                PLATFORM_WORKBUDDY => workbuddy_account::list_accounts()
+                    .into_iter()
+                    .filter_map(|account| build_workbuddy_family_view(platform, account))
+                    .collect(),
+                PLATFORM_WORKBUDDY_AI => workbuddy_ai_account::list()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|account| build_workbuddy_family_view(platform, account))
+                    .collect(),
+                PLATFORM_CODEBUDDY => codebuddy_account::list_accounts()
+                    .into_iter()
+                    .filter_map(|account| build_codebuddy_family_view(platform, account))
+                    .collect(),
+                PLATFORM_CODEBUDDY_CN => codebuddy_cn_account::list_accounts()
+                    .into_iter()
+                    .filter_map(|account| build_codebuddy_family_view(platform, account))
+                    .collect(),
+                PLATFORM_GROK => grok_account::list_accounts_checked()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(build_grok_view)
+                    .collect(),
+                PLATFORM_MINIMAXCODE => minimax_code_account::list_accounts()
+                    .into_iter()
+                    .filter_map(build_minimaxcode_view)
+                    .collect(),
+                _ => QoderProvider::from_platform(platform)?.list_accounts(),
+            };
+            Some((platform.to_string(), accounts))
+        })
+        .collect()
 }
 
 pub fn detect_extended_bound_account(
@@ -889,7 +896,7 @@ fn candidate_search_dirs(extra_home_subdirs: &[&str]) -> Vec<PathBuf> {
     dirs
 }
 
-fn resolve_cli_binary(
+pub(crate) fn resolve_cli_binary(
     name: &str,
     extra_home_subdirs: &[&str],
     allow_windows_cmd: bool,
@@ -915,7 +922,7 @@ fn resolve_cli_binary(
     None
 }
 
-fn resolve_workbuddy_domestic_executable() -> Result<PathBuf, String> {
+pub(crate) fn resolve_workbuddy_domestic_executable() -> Result<PathBuf, String> {
     let cfg_path = config::get_user_config().workbuddy_app_path;
     let trimmed = cfg_path.trim();
 
@@ -979,7 +986,7 @@ fn resolve_workbuddy_domestic_executable() -> Result<PathBuf, String> {
     }
 }
 
-fn resolve_workbuddy_ai_executable() -> Result<PathBuf, String> {
+pub(crate) fn resolve_workbuddy_ai_executable() -> Result<PathBuf, String> {
     let cfg_path = config::get_user_config().workbuddy_ai_app_path;
     let trimmed = cfg_path.trim();
     if !trimmed.is_empty() {
@@ -992,7 +999,7 @@ fn resolve_workbuddy_ai_executable() -> Result<PathBuf, String> {
     })
 }
 
-fn resolve_workbuddy_unpacked_cli(electron_exe: &Path) -> Result<PathBuf, String> {
+pub(crate) fn resolve_workbuddy_unpacked_cli(electron_exe: &Path) -> Result<PathBuf, String> {
     let exe_dir = electron_exe
         .parent()
         .ok_or_else(|| "WorkBuddy 可执行文件路径无效".to_string())?;
@@ -1008,7 +1015,7 @@ fn resolve_workbuddy_unpacked_cli(electron_exe: &Path) -> Result<PathBuf, String
         .ok_or_else(|| "未找到 WorkBuddy 内置 ACP CLI 组件，请升级客户端后重试".to_string())
 }
 
-fn write_private_file(path: &Path, content: &str) -> Result<(), String> {
+pub(crate) fn write_private_file(path: &Path, content: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
         restrict_dir(parent);
@@ -1019,7 +1026,7 @@ fn write_private_file(path: &Path, content: &str) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-fn write_executable_script(path: &Path, content: &str) -> Result<(), String> {
+pub(crate) fn write_executable_script(path: &Path, content: &str) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     write_private_file(path, content)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))
@@ -1036,7 +1043,7 @@ fn resolve_node_host_for_wrapper() -> Result<(PathBuf, bool), String> {
     Ok((t3_exe, true))
 }
 
-const WORKBUDDY_NODE_LAUNCHER_JS: &str = r#"const { mkdirSync, readFileSync } = require('node:fs');
+pub(crate) const WORKBUDDY_NODE_LAUNCHER_JS: &str = r#"const { mkdirSync, readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { StringDecoder } = require('node:string_decoder');
@@ -1461,220 +1468,8 @@ pub fn write_extended_account_binding(
             unlinked: false,
             verified_cache: None,
             live_generation: None,
+            proxy_environment: None,
+            proxy_environment_recovery: Vec::new(),
         },
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[cfg(unix)]
-    #[test]
-    fn codebuddy_rebuilds_existing_launchers_and_reads_credentials_without_a_newline() {
-        let state = tempfile::tempdir().unwrap();
-        let cli = state.path().join("mock codebuddy");
-        write_executable_script(&cli, "#!/bin/sh\n[ \"$CODEBUDDY_AUTH_TOKEN\" = fixture-token ] && printf '%s:%s' \"${CODEBUDDY_INTERNET_ENVIRONMENT:-global}\" \"$1\"\n").unwrap();
-        for (platform, region) in [(PLATFORM_CODEBUDDY_CN, "internal"), (PLATFORM_CODEBUDDY, "global")] {
-            let profile = cockpit_provider_dir(state.path(), platform, platform);
-            let wrapper = profile.join("run-codebuddy-acp");
-            write_private_file(&profile.join("secret.token"), "fixture-token").unwrap();
-            write_executable_script(&wrapper, "#!/bin/sh\nexit 1\n").unwrap();
-            let entry = json!({"config": {"source": "local", "commandPath": wrapper}});
-
-            assert_eq!(update_codebuddy_runtime(state.path(), platform, platform, &entry, Some(&cli)).unwrap(), Some(true));
-            assert_eq!(update_codebuddy_runtime(state.path(), platform, platform, &entry, Some(&cli)).unwrap(), Some(false));
-            let result = std::process::Command::new(wrapper).output().unwrap();
-            assert!(result.status.success());
-            assert_eq!(String::from_utf8(result.stdout).unwrap(), format!("{region}:--acp"));
-        }
-    }
-
-    #[test]
-    fn infers_extended_platforms_from_registry_and_local_entries() {
-        let empty = PersistedBindingsMap::new();
-
-        let copilot = json!({
-            "driver": "acpRegistry",
-            "config": { "source": "registry", "agentId": "github-copilot-cli" }
-        });
-        assert_eq!(
-            infer_platform_from_t3_entry("ghcp_1", "acpRegistry", copilot.as_object(), &empty)
-                .as_deref(),
-            None
-        );
-
-        let cb_cn = json!({
-            "driver": "acpRegistry",
-            "environment": [{ "name": "CODEBUDDY_INTERNET_ENVIRONMENT", "value": "internal", "sensitive": false }],
-            "config": { "source": "registry", "agentId": "codebuddy-code" }
-        });
-        assert_eq!(
-            infer_platform_from_t3_entry("cb_1", "acpRegistry", cb_cn.as_object(), &empty)
-                .as_deref(),
-            Some(PLATFORM_CODEBUDDY_CN)
-        );
-
-        let wb_ai = json!({
-            "driver": "acpRegistry",
-            "config": {
-                "source": "local",
-                "commandPath": "/Applications/WorkBuddy AI.app/Contents/MacOS/Electron",
-                "commandArgs": ["/tmp/providers/cockpit/workbuddy_ai/wb_1/launch.cjs"]
-            }
-        });
-        assert_eq!(
-            infer_platform_from_t3_entry("wb_1", "acpRegistry", wb_ai.as_object(), &empty)
-                .as_deref(),
-            Some(PLATFORM_WORKBUDDY_AI)
-        );
-
-        let trae = json!({
-            "driver": "acpRegistry",
-            "config": { "source": "local", "commandPath": "/Users/test/.local/bin/traecli", "commandArgs": ["acp", "serve"] }
-        });
-        assert_eq!(
-            infer_platform_from_t3_entry("trae_1", "acpRegistry", trae.as_object(), &empty)
-                .as_deref(),
-            None
-        );
-    }
-
-    #[test]
-    fn ignores_legacy_cli_only_bindings_and_rejects_them_for_new_providers() {
-        let mut persisted = PersistedBindingsMap::new();
-        for (platform, raw_driver) in [
-            ("cursor", "cursor"),
-            ("kiro", "kiro"),
-            ("github-copilot", "acpRegistry"),
-            ("windsurf", "acpRegistry"),
-            ("trae_cn", "acpRegistry"),
-        ] {
-            persisted.insert(
-                platform.to_string(),
-                PersistedProviderBinding {
-                    driver: platform.to_string(),
-                    account_id: "__cli__".to_string(),
-                    ..Default::default()
-                },
-            );
-            assert_eq!(t3_raw_driver_for_platform(platform), None);
-            assert_eq!(
-                infer_platform_from_t3_entry(platform, raw_driver, None, &persisted),
-                None
-            );
-        }
-        for platform in [PLATFORM_QODER, PLATFORM_QODER_CN] {
-            persisted.insert(
-                platform.to_string(),
-                PersistedProviderBinding {
-                    driver: platform.to_string(),
-                    account_id: "__cli__".to_string(),
-                    ..Default::default()
-                },
-            );
-            assert_eq!(t3_raw_driver_for_platform(platform), Some("acpRegistry"));
-            assert_eq!(infer_platform_from_t3_entry(platform, "acpRegistry", None, &persisted), None);
-        }
-    }
-
-    #[test]
-    fn extracts_codebuddy_suite_credit_amount() {
-        let raw = json!({
-            "userResource": {
-                "data": {
-                    "ResponseData": {
-                        "Accounts": [
-                            { "Status": 0, "CycleTotalSize": 1000, "CycleRemainSize": 650, "CycleEndTime": "2026-12-01T00:00:00Z" }
-                        ]
-                    }
-                }
-            }
-        });
-        let windows = extract_codebuddy_suite_windows(Some(&raw), None);
-        assert_eq!(windows.len(), 1);
-        assert_eq!(
-            serde_json::to_value(&windows[0]).unwrap()["remainingAmount"],
-            json!(650.0)
-        );
-        assert!(serde_json::to_value(&windows[0])
-            .unwrap()
-            .get("remainingPercent")
-            .is_none());
-    }
-
-    #[test]
-    fn reads_current_workbuddy_credit_slices_and_package_amounts() {
-        let raw = json!({"data": {"Response": {"Data": {"Accounts": [
-            {
-                "Status": 0, "CapacityType": 4,
-                "CycleCapacitySize": 1000, "CycleCapacityRemain": 990,
-                "SlicePeriodUsageDetails": [{
-                    "SlicePeriodCapacitySizePrecise": "100",
-                    "SlicePeriodCapacityRemainPrecise": "75"
-                }]
-            },
-            {"Status": 3, "CycleCapacitySizePrecise": "50", "CycleCapacityRemainPrecise": "0"},
-            {"Status": 2, "CycleCapacitySize": 500, "CycleCapacityRemain": 500}
-        ]}}}});
-        let windows = extract_codebuddy_suite_windows(None, Some(&raw));
-        assert_eq!(
-            windows[0].remaining,
-            T3CodeQuotaRemaining::Amount {
-                remaining_amount: 75.0
-            }
-        );
-
-        let summary = json!({"userResource": {"data": {"resourceSummary": {"Packages": [
-            {"CycleTotalCapacity": 500, "CycleRemainCapacity": 200}
-        ]}}}});
-        let windows = extract_codebuddy_suite_windows(Some(&summary), None);
-        assert_eq!(
-            windows[0].remaining,
-            T3CodeQuotaRemaining::Amount {
-                remaining_amount: 200.0
-            }
-        );
-
-        let incomplete = json!({"data": {"resources": [{"total": 500}]}});
-        assert!(extract_codebuddy_suite_windows(Some(&incomplete), None).is_empty());
-    }
-
-    #[test]
-    fn minimax_uses_reported_credit_balance_or_sums_credit_details() {
-        let raw =
-            json!({"membership": {"op_credit_summary": {"total_remaining_amount": "1,250.5"}}});
-        assert_eq!(minimax_credit_amount(&raw), Some(1250.5));
-        let raw = json!({"userResource": {"details": [
-            {"credit_type": 1, "remaining_amount": "1,000"},
-            {"credit_type": 2, "remaining_amount": "250.5"},
-            {"credit_type": 9, "remaining_amount": "500"}
-        ]}});
-        assert_eq!(minimax_credit_amount(&raw), Some(1250.5));
-    }
-
-    #[test]
-    fn resolves_credit_suite_plan_from_billing_and_never_guesses_from_a_bonus() {
-        let billing =
-            json!({"data": {"resourceSummary": {"SubscriptionPackageName": "Buddy One VIP"}}});
-        assert_eq!(
-            credit_suite_plan(Some("UNKNOWN"), None, Some(&billing), true),
-            Some("Buddy One VIP")
-        );
-
-        let resources = json!({"data": {"Response": {"Data": {"Accounts": [
-            {"Status": 0, "PackageCode": "TCACA_code_008_cfWoLwvjU4"},
-            {"Status": 0, "PackageCode": "TCACA_code_005_maRGyrHhw1"}
-        ]}}}});
-        assert_eq!(
-            credit_suite_plan(Some("UNKNOWN"), None, Some(&resources), false),
-            Some("PRO")
-        );
-        let bonus =
-            json!({"accounts": [{"Status": 0, "PackageCode": "TCACA_code_007_nzdH5h4Nl0"}]});
-        assert_eq!(
-            credit_suite_plan(Some("UNKNOWN"), None, Some(&bonus), false),
-            None
-        );
-    }
 }

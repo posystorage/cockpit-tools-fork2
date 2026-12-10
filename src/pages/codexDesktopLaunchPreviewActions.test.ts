@@ -135,10 +135,20 @@ test('an account launch already dispatched before closing continues without touc
     activeLaunchPreviewAccount: { id: 'old-account' }, launchPreviewInstanceId: 'old-instance', launchPreviewCliIntent: false,
     persistCodexLaunchPreviewLastInstanceId() {}, isCodexApiKeyAccount: () => false,
     DEFAULT_CODEX_INSTANCE_ID: '__default__', resolveCodexProviderBindAccountId: () => 'old-binding',
-    codexInstanceStore: { updateInstance: async () => {
-      calls.push('bind'); return { id: 'old-instance', launchMode: 'desktop' };
+    codexInstanceStore: {
+      updateInstance: async () => {
+        calls.push('bind'); return { id: 'old-instance', launchMode: 'desktop' };
+      },
+      fetchInstances: async () => calls.push('refresh'),
     },
-      startInstance: () => { calls.push('start'); return gate.promise; } },
+    codexInstanceService: {
+      startInstance: (id: string, options: { expectedSwitchBinding: string }) => {
+        assert.equal(id, 'old-instance');
+        assert.equal(options.expectedSwitchBinding, 'old-binding');
+        calls.push('start');
+        return gate.promise;
+      },
+    },
     setLaunchPreviewAccount: () => { calls.push('close'); current = false; },
   };
   const execute = productionCallback('./useCodexAccountsAccessController.tsx', 'handleExecuteLaunchPreview', context);
@@ -147,7 +157,7 @@ test('an account launch already dispatched before closing continues without touc
   assert.deepEqual(calls, ['bind', 'start', 'close']);
   gate.resolve(true);
   assert.equal(await pending, true);
-  assert.deepEqual(calls, ['bind', 'start', 'close']);
+  assert.deepEqual(calls, ['bind', 'start', 'close', 'refresh']);
 });
 
 for (const boundary of ['bind', 'activate']) {

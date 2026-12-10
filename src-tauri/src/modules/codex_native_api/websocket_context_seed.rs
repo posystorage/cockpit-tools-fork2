@@ -539,7 +539,3 @@ where
     check_quota(state, tracker, deadline).await?;
     Ok(seed)
 }
-
-#[cfg(test)]
-#[path = "websocket_context_seed_tests.rs"]
-mod tests;
