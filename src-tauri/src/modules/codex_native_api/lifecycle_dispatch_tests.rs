@@ -2,6 +2,7 @@ fn dispatch_route(account_id: &str) -> Route {
     Route {
         account_id: account_id.into(),
         account_email: None,
+        session_affinity: None,
         continuity_account_id: None,
         owner_id: account_id.into(),
         installation_profile: None,

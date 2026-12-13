@@ -60,7 +60,7 @@ function controller() {
     'accountModelRuleSelected', 'accountModelRuleBulkText', 'pricingModalOpen', 'pricingDrafts', 'pricingError',
     'pricingRepriceProgress', 'timeoutsModalOpen', 'timeoutDrafts', 'timeoutsError', 'receiveTimeoutError', 'selectedTimeoutPresetId',
     'timeoutPresetNameDraft', 'sessionIdentityMappingEnabledDraft', 'sessionAffinityDraft', 'sessionAffinityTtlDraft',
-    'responsesWebsocketsEnabledDraft', 'maxRetryCredentialsDraft', 'maxRetryIntervalDraft', 'disableCoolingDraft',
+    'responsesWebsocketsEnabledDraft', 'switchNoticeModeDraft', 'maxRetryCredentialsDraft', 'maxRetryIntervalDraft', 'disableCoolingDraft',
     'immediateSseResponseDraft', 'maxConcurrentImageRequestsDraft', 'maxAccountConcurrencyDraft', 'accountConcurrencyWaitDraft',
     'filteredStatsResult', 'filteredStatsWindow', 'statsRangeError', 'requestLogError', 'requestLogRefreshNonce',
     'statsDetailsRefreshing', 'statsRequestSeqRef',
@@ -282,7 +282,7 @@ test('account overview API activation reveals the shared confirmation dialog wit
       DEFAULT_CODEX_INSTANCE_ID: '__default__', CODEX_API_SERVICE_BIND_ID: '__api_service__',
       CODEX_LAUNCH_PREVIEW_API_SERVICE_CARD_KEY: 'service',
       persistCodexLaunchPreviewLastInstanceId() {},
-      codexInstanceStore: { updateInstance: async () => { calls.push('bind'); } },
+      codexInstanceStore: { fetchInstances: async () => { calls.push('refresh'); } },
       handleActivateLocalAccess: async () => { calls.push('activate'); throw new Error(pendingLaunch); },
       setLocalAccessLaunchPreviewOpen: (open: boolean) => { assert.equal(open, false); calls.push('close-preview'); },
       reloadLocalAccessState: async () => { calls.push('read-state'); },
@@ -290,9 +290,7 @@ test('account overview API activation reveals the shared confirmation dialog wit
     };
     vm.runInNewContext(compiled, context);
     assert.equal(await context.execute(), false);
-    assert.deepEqual(calls, instanceId === '__default__'
-      ? ['activate', 'close-preview', 'read-state']
-      : ['bind', 'activate', 'close-preview', 'read-state']);
+    assert.deepEqual(calls, ['activate', 'refresh', 'close-preview', 'read-state']);
   }
 });
 

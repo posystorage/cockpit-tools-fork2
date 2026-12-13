@@ -53,10 +53,9 @@ async fn native_quota_cdp_uses_only_runtime_evaluation_and_reports_exceptions() 
             url: "app://-/index.html".into(),
             websocket_url: Some(format!("ws://{address}")),
         };
-        let result = evaluate_target(
+        let result = transport::Transport::default().quota(
             &target,
             &native_quota_script(enabled, false, "test-session"),
-            NATIVE_QUOTA_SCRIPT_KIND,
         )
         .await;
         assert_eq!(result.is_none(), exception);

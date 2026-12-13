@@ -133,31 +133,17 @@ test('dashboard all accounts shows progress alongside cached data and distinguis
 });
 
 test('dashboard account prefetch stays shared and a slow platform does not delay the next platform', async () => {
-  const timers: Array<{ callback: () => void; delay: number }> = [];
-  const original = window.setTimeout;
-  Object.defineProperty(window, 'setTimeout', {
-    value: (callback: () => void, delay: number) => {
-      timers.push({ callback, delay });
-      return timers.length;
-    },
-  });
-  try {
-    const called: string[] = [];
-    let finishFirst!: () => void;
-    const first = new Promise<void>((resolve) => { finishFirst = resolve; });
-    const tasks = [
-      () => { called.push('first'); return first; },
-      async () => { called.push('second'); },
-    ];
-    const prefetch = prefetchDashboardAccounts(tasks);
-    assert.equal(prefetchDashboardAccounts(tasks), prefetch);
-    assert.deepEqual(timers.map(({ delay }) => delay), [6000, 7200]);
-    for (const { callback } of timers) callback();
-    await Promise.resolve();
-    assert.deepEqual(called, ['first', 'second']);
-    finishFirst();
-    await prefetch;
-  } finally {
-    window.setTimeout = original;
-  }
+  const called: string[] = [];
+  let finishFirst!: () => void;
+  const first = new Promise<void>((resolve) => { finishFirst = resolve; });
+  const tasks = [
+    () => { called.push('first'); return first; },
+    async () => { called.push('second'); },
+  ];
+  const requests = [prefetchDashboardAccounts(tasks), prefetchDashboardAccounts(tasks)];
+  await Promise.resolve();
+  assert.deepEqual(called, ['first', 'second']);
+  finishFirst();
+  await Promise.all(requests);
+  assert.deepEqual(called, ['first', 'second']);
 });

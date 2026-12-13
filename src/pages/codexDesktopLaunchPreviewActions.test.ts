@@ -35,7 +35,7 @@ async function reached(calls: string[], boundary: string) {
 }
 
 const providerFile = '../components/codex/CodexModelProviderManager.tsx';
-for (const boundary of ['access', 'bind', 'start', 'switch', 'reload-account', 'reload-api', 'reload-instances']) {
+for (const boundary of ['access', 'start', 'switch', 'reload-account', 'reload-api', 'reload-instances']) {
   for (const failed of [false, true]) {
     test(`provider desktop ${boundary} ${failed ? 'failure' : 'completion'} cannot touch a replacement preview`, async () => {
       const calls: string[] = [], gate = delayed();
@@ -51,7 +51,8 @@ for (const boundary of ['access', 'bind', 'start', 'switch', 'reload-account', '
         resolveCodexApiProviderPresetId: () => 'custom', resolveGatewayModeByWireApi: () => 'gateway',
         resolveProviderWireApi: () => 'responses', buildCodexProviderGatewayBindId: () => 'old-binding',
         resolveCodexProviderBindAccountId: () => 'old-binding',
-        updateCodexInstance: operation('bind', { id: 'old-instance', launchMode: 'desktop' }),
+        displayInstances: [{ id: 'old-instance', launchMode: 'desktop' }],
+        isCodexLaunchUnconfirmed: () => false,
         startCodexInstance: operation('start'),
         switchInstanceAccount: operation('switch', false), reloadCurrentAccount: operation('reload-account'),
         reloadLocalAccessState: operation('reload-api'), reloadCodexInstances: operation('reload-instances'),
@@ -100,7 +101,7 @@ for (const boundary of ['access', 'bind']) {
   }
 }
 
-for (const boundary of ['access', 'bind', 'switch', 'refresh']) {
+for (const boundary of ['access', 'switch', 'refresh']) {
   test(`account desktop ${boundary} completion cannot launch or close a later preview`, async () => {
     const calls: string[] = [], gate = delayed();
     let current = true;
@@ -136,15 +137,16 @@ test('an account launch already dispatched before closing continues without touc
     persistCodexLaunchPreviewLastInstanceId() {}, isCodexApiKeyAccount: () => false,
     DEFAULT_CODEX_INSTANCE_ID: '__default__', resolveCodexProviderBindAccountId: () => 'old-binding',
     codexInstanceStore: {
+      instances: [{ id: 'old-instance', launchMode: 'desktop' }],
       updateInstance: async () => {
         calls.push('bind'); return { id: 'old-instance', launchMode: 'desktop' };
       },
       fetchInstances: async () => calls.push('refresh'),
     },
     codexInstanceService: {
-      startInstance: (id: string, options: { expectedSwitchBinding: string }) => {
+      startInstance: (id: string, options: { pendingSwitch: {bindAccountId: string} }) => {
         assert.equal(id, 'old-instance');
-        assert.equal(options.expectedSwitchBinding, 'old-binding');
+        assert.equal(options.pendingSwitch.bindAccountId, 'old-binding');
         calls.push('start');
         return gate.promise;
       },
@@ -154,13 +156,13 @@ test('an account launch already dispatched before closing continues without touc
   const execute = productionCallback('./useCodexAccountsAccessController.tsx', 'handleExecuteLaunchPreview', context);
   const pending = execute(true, undefined, () => current);
   await reached(calls, 'start');
-  assert.deepEqual(calls, ['bind', 'start', 'close']);
+  assert.deepEqual(calls, ['close', 'start']);
   gate.resolve(true);
   assert.equal(await pending, true);
-  assert.deepEqual(calls, ['bind', 'start', 'close', 'refresh']);
+  assert.deepEqual(calls, ['close', 'start', 'refresh']);
 });
 
-for (const boundary of ['bind', 'activate']) {
+for (const boundary of ['save', 'activate']) {
   for (const failed of [false, true]) {
     test(`API Service ${boundary} ${failed ? 'failure' : 'completion'} cannot close or update a replacement preview`, async () => {
       const calls: string[] = [], gate = delayed();
@@ -169,14 +171,21 @@ for (const boundary of ['bind', 'activate']) {
         launchPreviewInstanceId: 'old-instance', DEFAULT_CODEX_INSTANCE_ID: '__default__',
         CODEX_API_SERVICE_BIND_ID: '__api_service__', CODEX_LAUNCH_PREVIEW_API_SERVICE_CARD_KEY: 'api',
         persistCodexLaunchPreviewLastInstanceId() {},
-        codexInstanceStore: { updateInstance: async () => { calls.push('bind'); if (boundary === 'bind') await gate.promise; } },
-        handleActivateLocalAccess: async () => { calls.push('activate'); return boundary === 'activate' ? gate.promise : {}; },
+        codexInstanceStore: { fetchInstances: async () => { calls.push('refresh'); } },
+        handleActivateLocalAccess: async ({ saveAfterConfirmation }: { saveAfterConfirmation: () => Promise<boolean> }) => {
+          if (!await saveAfterConfirmation()) return;
+          calls.push('activate'); return boundary === 'activate' ? gate.promise : {};
+        },
         setLocalAccessLaunchPreviewOpen: () => calls.push('close'), reloadLocalAccessState: () => calls.push('reload'),
         isCodexLaunchUnconfirmed: () => false, presentWindowsOperationError: () => { calls.push('error-dialog'); return true; },
         t: (key: string) => key,
       };
       const execute = productionCallback('./useCodexAccountsLocalAccessController.tsx', 'handleExecuteLocalAccessLaunchPreview', context);
-      const pending = execute(true, undefined, () => current);
+      const pending = execute(true, { saveAfterConfirmation: async () => {
+        calls.push('save');
+        if (boundary === 'save') await gate.promise;
+        return current;
+      } }, () => current);
       await reached(calls, boundary);
       current = false;
       const before = [...calls];

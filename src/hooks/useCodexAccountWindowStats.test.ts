@@ -1,107 +1,171 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { deferred, loadHookModule, settlePromises } from '../../tests/helpers/reactHookHarness';
-import * as stats from '../utils/codexAccountWindowStats';
 import type { CodexAccount } from '../types/codex';
+import type { CodexLocalAccessAccountWindowQuery, CodexLocalAccessAccountWindowStats } from '../types/codexLocalAccess';
+import * as accountWindowStats from '../utils/codexAccountWindowStats';
 
-test('overview stats refresh on committed usage and ignore hidden windows and display-only rerenders', async (context) => {
-  context.mock.timers.enable({ apis: ['setTimeout'] });
-  const intervals = new Map<number, () => void>(); let intervalId = 0;
-  const listeners = new Map<string, (event: any) => void>();
-  const window = Object.assign(new EventTarget(), {
-    setInterval(callback: () => void) { intervals.set(++intervalId, callback); return intervalId; },
-    clearInterval(id: number) { intervals.delete(id); },
-  });
+const usageCommitted = 'codex-local-access-usage-committed';
+
+function renderOverview(
+  t: TestContext,
+  nativeVisible: boolean,
+  read: (queries: CodexLocalAccessAccountWindowQuery[]) => Promise<CodexLocalAccessAccountWindowStats[]> = async () => [],
+) {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: Date.UTC(2026, 11, 11) });
   const document = Object.assign(new EventTarget(), { visibilityState: 'visible' });
-  const reads: ReturnType<typeof deferred<any[]>>[] = [];
-  const hook = loadHookModule(new URL('./useCodexAccountWindowStats.ts', import.meta.url), {
-    '../utils/codexAccountWindowStats': { ...stats,
-      createCodexAccountWindowStatsReader: (options: any) => stats.createCodexAccountWindowStatsReader({ ...options, minRefreshMs: 0 }),
+  const nativeWindow = new EventTarget();
+  const listeners = new Map<string, () => void>();
+  const intervals = new Set<ReturnType<typeof setInterval>>();
+  const queries: CodexLocalAccessAccountWindowQuery[][] = [];
+  const accounts = ['first', 'second'].map((id): CodexAccount => ({
+    id, email: '', created_at: 0, last_used: 0,
+    tokens: { id_token: '', access_token: '' },
+    quota: {
+      hourly_percentage: 50, weekly_percentage: 0,
+      hourly_window_present: true, weekly_window_present: false,
     },
-    '../services/codexLocalAccessService': { queryCodexLocalAccessAccountWindowStats() { const job = deferred<any[]>(); reads.push(job); return job.promise; } },
-    '../utils/accountSyncEvents': { CURRENT_ACCOUNT_CHANGED_EVENT: 'current' },
-    '../utils/tauriEventListener': { subscribeTauriEvent(name: string, handler: (event: any) => void) { listeners.set(name, handler); return () => listeners.delete(name); } },
-  }, { window, document });
-  const first = { id: 'a', quota: { hourly_percentage: 80, weekly_percentage: 90, hourly_reset_time: 2_000_000_000 } } as CodexAccount;
-  let accounts = [first]; let active = true;
-  const render = () => hook.exports.useCodexAccountWindowStats(active, accounts, ['a']);
-  assert.equal(hook.render(render).ready, false);
-  context.mock.timers.tick(250); assert.equal(reads.length, 1);
-  const row = (count: number) => ({ accountId: 'a', windowKey: 'primary', requestCount: count, inputTokens: 100,
-    cachedTokens: 50, outputTokens: 20, totalTokens: 120, estimatedCostUsd: 0.1 });
-  reads[0].resolve([row(1)]); await settlePromises();
-  assert.equal(hook.flush().byAccountId.a.primary.requestCount, 1);
-  for (let i = 0; i < 10; i++) { accounts = [{ ...first, account_name: `display-${i}` }]; hook.flush(); }
-  context.mock.timers.tick(1000); assert.equal(reads.length, 1);
-  listeners.get('codex-local-access-usage-committed')!({}); context.mock.timers.tick(250);
-  assert.equal(reads.length, 2, 'a committed request refreshes before the periodic timer');
-  reads[1].resolve([row(2)]); await settlePromises(); assert.equal(hook.flush().byAccountId.a.primary.requestCount, 2);
-  listeners.get('codex:quota-updated')!({ payload: { account_id: 'a' } });
-  document.visibilityState = 'hidden'; [...intervals.values()][0](); context.mock.timers.tick(250); assert.equal(reads.length, 2);
-  document.visibilityState = 'visible'; document.dispatchEvent(new Event('visibilitychange')); context.mock.timers.tick(250);
-  reads[2].resolve([row(3)]); await settlePromises(); assert.equal(hook.flush().byAccountId.a.primary.requestCount, 3);
-  accounts = [{ ...first, quota: { ...first.quota!, hourly_reset_time: 2_000_000_100 } }];
-  assert.equal(hook.flush().byAccountId.a.primary.requestCount, 3, 'reset-time corrections retain visible counters before effects and while querying');
-  context.mock.timers.tick(250);
-  reads[3].resolve([row(4)]); await settlePromises(); assert.equal(hook.flush().byAccountId.a.primary.requestCount, 4);
-  listeners.get('codex:quota-updated')!({ payload: { account_id: 'other' } }); context.mock.timers.tick(250); assert.equal(reads.length, 4);
-  listeners.get('codex:quota-updated')!({ payload: { account_id: 'a' } }); context.mock.timers.tick(250); assert.equal(reads.length, 5);
-  active = false; assert.equal(hook.flush().ready, false); assert.equal(intervals.size, 0); assert.equal(listeners.size, 0);
-  active = true; assert.equal(hook.flush().ready, false); context.mock.timers.tick(1000);
-  assert.equal(reads.length, 5, 'reopening waits for the old physical native query');
-  reads[4].resolve([row(999)]); await settlePromises(); assert.equal(hook.flush().ready, false);
-  context.mock.timers.tick(250); assert.equal(reads.length, 6);
-  reads[5].resolve([row(6)]); await settlePromises(); assert.equal(hook.flush().byAccountId.a.primary.requestCount, 6);
-  hook.unmount();
+  }));
+  const window = Object.assign(new EventTarget(), {
+    setInterval(callback: () => void, duration: number) {
+      const timer = setInterval(callback, duration);
+      intervals.add(timer);
+      return timer;
+    },
+    clearInterval(timer: ReturnType<typeof setInterval>) {
+      intervals.delete(timer);
+      clearInterval(timer);
+    },
+  });
+  const harness = loadHookModule(new URL('./useCodexAccountWindowStats.ts', import.meta.url), {
+    '../utils/accountSyncEvents': { CURRENT_ACCOUNT_CHANGED_EVENT: 'current-account-changed' },
+    '../utils/tauriEventListener': {
+      subscribeTauriEvent: (name: string, listener: () => void) => {
+        listeners.set(name, listener);
+        return () => { listeners.delete(name); };
+      },
+    },
+    '../services/codexLocalAccessService': {
+      queryCodexLocalAccessAccountWindowStats: (batch: CodexLocalAccessAccountWindowQuery[]) => {
+        queries.push(batch);
+        return read(batch);
+      },
+    },
+    '../utils/codexAccountWindowStats': accountWindowStats,
+    '../utils/mainWindowContentVisibility': {
+      isMainWindowContentVisible: () => nativeVisible && document.visibilityState === 'visible',
+      subscribeMainWindowContentVisibility: (listener: () => void) => {
+        nativeWindow.addEventListener('visibilitychange', listener);
+        return () => nativeWindow.removeEventListener('visibilitychange', listener);
+      },
+    },
+  }, { Date, document, window });
+
+  let active = true;
+  let memberIds = ['first'];
+  const render = () => harness.exports.useCodexAccountWindowStats(active, accounts, memberIds);
+  harness.render(render);
+  t.after(harness.unmount);
+
+  return {
+    queries, intervals,
+    changeNativeVisibility(visible: boolean) {
+      if (nativeVisible === visible) return;
+      nativeVisible = visible;
+      nativeWindow.dispatchEvent(new Event('visibilitychange'));
+    },
+    changeAccount(id: string) {
+      memberIds = [id];
+      return harness.flush();
+    },
+    focus() { window.dispatchEvent(new Event('focus')); },
+    commitUsage() { listeners.get(usageCommitted)?.(); },
+    deactivate() { active = false; harness.flush(); },
+    async advance(ms: number) {
+      t.mock.timers.tick(ms);
+      await settlePromises();
+      return harness.flush();
+    },
+  };
+}
+
+test('account window statistics start and stop with native window visibility', async (t) => {
+  const overview = renderOverview(t, false);
+  overview.focus();
+  overview.commitUsage();
+  await overview.advance(250);
+  await overview.advance(30_000);
+  assert.equal(overview.queries.length, 0);
+  assert.equal(overview.intervals.size, 0);
+
+  overview.changeNativeVisibility(true);
+  overview.focus();
+  overview.commitUsage();
+  await overview.advance(250);
+  assert.equal(overview.queries.length, 1);
+  assert.equal(overview.intervals.size, 1);
+
+  await overview.advance(30_000);
+  await overview.advance(250);
+  assert.equal(overview.queries.length, 2);
+
+  overview.changeNativeVisibility(false);
+  overview.commitUsage();
+  await overview.advance(30_000);
+  assert.equal(overview.queries.length, 2);
+  assert.equal(overview.intervals.size, 0);
+
+  overview.deactivate();
+  overview.changeNativeVisibility(true);
+  await overview.advance(30_000);
+  assert.equal(overview.queries.length, 2);
+  assert.equal(overview.intervals.size, 0);
 });
 
-test('identity changes hide both old windows in the first render before effects and reject pending old reads', async (context) => {
-  context.mock.timers.enable({ apis: ['setTimeout'] });
-  const intervals: (() => void)[] = [];
-  const window = Object.assign(new EventTarget(), {
-    setInterval(callback: () => void) { intervals.push(callback); return intervals.length; },
-    clearInterval() {},
+test('hiding prevents a queued read and restoring refreshes only the latest account', async (t) => {
+  const overview = renderOverview(t, true);
+  overview.changeNativeVisibility(false);
+  overview.changeAccount('second');
+  overview.commitUsage();
+  await overview.advance(5_000);
+  assert.equal(overview.queries.length, 0);
+
+  overview.changeNativeVisibility(true);
+  overview.commitUsage();
+  overview.focus();
+  await overview.advance(250);
+  assert.deepEqual(overview.queries.flat().map(({ accountId }) => accountId), ['second']);
+});
+
+test('restoring keeps an in-flight read serialized and discards obsolete account statistics', async (t) => {
+  const previous = deferred<CodexLocalAccessAccountWindowStats[]>();
+  const overview = renderOverview(t, true, async ([{ accountId, windowKey }]) => {
+    if (accountId === 'first') return previous.promise;
+    return [{
+      accountId, windowKey, requestCount: 2, inputTokens: 1, cachedTokens: 0,
+      outputTokens: 1, totalTokens: 2, estimatedCostUsd: 0,
+    }];
   });
-  const document = Object.assign(new EventTarget(), { visibilityState: 'visible' });
-  const reads: ReturnType<typeof deferred<any[]>>[] = [];
-  const queries: any[][] = [];
-  const hook = loadHookModule(new URL('./useCodexAccountWindowStats.ts', import.meta.url), {
-    '../utils/codexAccountWindowStats': { ...stats,
-      createCodexAccountWindowStatsReader: (options: any) => stats.createCodexAccountWindowStatsReader({ ...options, minRefreshMs: 0 }),
-    },
-    '../services/codexLocalAccessService': { queryCodexLocalAccessAccountWindowStats(input: any[]) {
-      queries.push(input); const job = deferred<any[]>(); reads.push(job); return job.promise;
-    } },
-    '../utils/accountSyncEvents': { CURRENT_ACCOUNT_CHANGED_EVENT: 'current' },
-    '../utils/tauriEventListener': { subscribeTauriEvent() { return () => {}; } },
-  }, { window, document });
-  const first = { id: 'a', account_id: 'official-a', email: 'a@example.com', quota: {
-    hourly_percentage: 80, weekly_percentage: 90, hourly_reset_time: 2_000_000_000, weekly_reset_time: 2_000_600_000,
-  } } as CodexAccount;
-  let accounts = [first];
-  const frames: any[] = [];
-  hook.render(() => {
-    const result = hook.exports.useCodexAccountWindowStats(true, accounts, ['a']);
-    frames.push(result); return result;
-  });
-  const rows = (count: number) => ['primary', 'secondary'].map(windowKey => ({ accountId: 'a', windowKey,
-    requestCount: count, inputTokens: 100, cachedTokens: 50, outputTokens: 20, totalTokens: 120, estimatedCostUsd: 0.1 }));
-  context.mock.timers.tick(250); reads[0].resolve(rows(7)); await settlePromises();
-  assert.equal(hook.flush().byAccountId.a.secondary.requestCount, 7);
-  intervals[0](); context.mock.timers.tick(250); assert.equal(reads.length, 2);
-  accounts = [{ ...first, account_id: 'official-replacement' }];
-  const changedFrame = frames.length;
-  hook.flush();
-  assert.equal(frames[changedFrame].byAccountId.a, undefined, 'identity filtering must happen before useEffect');
-  reads[1].resolve(rows(999)); await settlePromises();
-  assert.equal(hook.flush().byAccountId.a, undefined);
-  context.mock.timers.tick(250); assert.equal(reads.length, 3);
-  assert.ok(queries[2].every(query => query.officialAccountId === 'official-replacement'));
-  reads[2].resolve(rows(2)); await settlePromises();
-  assert.equal(hook.flush().byAccountId.a.primary.requestCount, 2);
-  accounts = [{ ...accounts[0], email: 'replacement@example.com' }];
-  const emailFrame = frames.length;
-  hook.flush();
-  assert.equal(frames[emailFrame].byAccountId.a, undefined, 'email changes also clear both windows in the first render');
-  hook.unmount();
+  await overview.advance(250);
+  assert.equal(overview.queries.length, 1);
+
+  overview.changeNativeVisibility(false);
+  overview.changeAccount('second');
+  overview.changeNativeVisibility(true);
+  overview.changeNativeVisibility(false);
+  overview.changeNativeVisibility(true);
+  overview.focus();
+  overview.commitUsage();
+  await overview.advance(5_000);
+  assert.equal(overview.queries.length, 1);
+  previous.resolve([{
+    accountId: 'first', windowKey: 'primary', requestCount: 17, inputTokens: 0,
+    cachedTokens: 0, outputTokens: 0, totalTokens: 0, estimatedCostUsd: 0,
+  }]);
+  const pending = await overview.advance(0);
+  assert.equal(pending.ready, false);
+  const latest = await overview.advance(250);
+  assert.equal(latest.byAccountId.second.primary.requestCount, 2);
+  assert.equal(latest.byAccountId.first, undefined);
+  assert.deepEqual(overview.queries.flat().map(({ accountId }) => accountId), ['first', 'second']);
 });

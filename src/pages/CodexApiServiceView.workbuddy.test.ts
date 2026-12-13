@@ -6,7 +6,7 @@ import ts from 'typescript';
 import { deferred, loadHookModule } from '../../tests/helpers/reactHookHarness';
 
 const rotationCode = 'WORKBUDDY_DELEGATE_KEY_ROTATION_UNSUPPORTED';
-const messageKey = 'workbuddy.nativeCodex.managedKeyRotation';
+const messageKey = 'codex.acpLaunch.managedKeyRotation';
 const managedMessage = '由工具桥管理，撤销配置后重新创建';
 const translate = (key: string, fallback?: unknown) => key === messageKey
   ? managedMessage : typeof fallback === 'string' ? fallback : key;

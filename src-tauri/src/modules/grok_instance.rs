@@ -342,7 +342,7 @@ pub fn mark_launched(instance_id: &str, pid: Option<u32>) -> Result<InstanceProf
     instance.last_launched_at = Some(Utc::now().timestamp_millis());
     instance.last_pid = pid;
     let updated = instance.clone();
-    save_instance_store(&store)?;
+    instance_store::record_process_state(INSTANCES_FILE, save_instance_store(&store));
     Ok(updated)
 }
 
@@ -356,7 +356,7 @@ pub fn update_instance_pid(instance_id: &str, pid: Option<u32>) -> Result<Instan
         .ok_or_else(|| "Grok 实例不存在".to_string())?;
     instance.last_pid = pid;
     let updated = instance.clone();
-    save_instance_store(&store)?;
+    instance_store::record_process_state(INSTANCES_FILE, save_instance_store(&store));
     Ok(updated)
 }
 
@@ -365,6 +365,6 @@ pub fn update_default_pid(pid: Option<u32>) -> Result<DefaultInstanceSettings, S
     let mut store = load_instance_store()?;
     store.default_settings.last_pid = pid;
     let updated = store.default_settings.clone();
-    save_instance_store(&store)?;
+    instance_store::record_process_state(INSTANCES_FILE, save_instance_store(&store));
     Ok(updated)
 }

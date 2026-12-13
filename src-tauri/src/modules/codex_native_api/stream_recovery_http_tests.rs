@@ -307,6 +307,7 @@ impl Host for TestHost {
             Ok(Route {
                 account_id: "account-a".into(),
                 account_email: None,
+                session_affinity: None,
                 continuity_account_id: None,
                 owner_id: if changed { "owner-b" } else { "owner-a" }.into(),
                 installation_profile: None,

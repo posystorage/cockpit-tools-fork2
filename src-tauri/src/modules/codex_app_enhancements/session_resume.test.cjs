@@ -6,6 +6,7 @@ const { test } = require("node:test");
 const vm = require("node:vm");
 
 const source = readFileSync(join(__dirname, "session_resume.js"), "utf8");
+const rpc = readFileSync(join(__dirname, "session_rpc.js"), "utf8");
 const threadId = "0dd5a489-92b1-4928-940d-56fc4e8541e2";
 const settings = { target: "specific", threadId, prompt: "Continue fixture", expectedTurn: null };
 
@@ -40,10 +41,10 @@ function renderer(replies, visible = "visible") {
     removeEventListener(_event, handler) { listeners.delete(handler); },
     dispatchEvent(event) { routes.push(event.data); },
   };
-  const run = vm.runInNewContext(source, {
+  const run = vm.runInNewContext(`(mode, settings, id) => (${source})(mode, settings, id, ${rpc})`, {
     window,
     location: { protocol: "app:", hostname: "-", pathname: "/index.html" },
-    document: { querySelector: () => ({}), visibilityState: visible },
+    document: { scripts: [], querySelector: () => ({}), visibilityState: visible },
     MessageEvent: class { constructor(_event, { data }) { this.data = data; } },
     crypto: { randomUUID }, setTimeout, clearTimeout,
   });

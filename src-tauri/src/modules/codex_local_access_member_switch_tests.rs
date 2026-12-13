@@ -289,9 +289,8 @@ fn member_switch_rejects_invalid_target_or_engine_without_mutating_original() {
 }
 
 #[test]
-fn member_switch_preserves_free_accounts_when_picker_hides_them() {
+fn member_switch_preserves_free_accounts_in_the_local_pool() {
     let current = collection();
-    assert!(current.restrict_free_accounts);
     let mut free = source();
     free.plan_type = Some("free".into());
     let projection = projection();
@@ -303,8 +302,8 @@ fn member_switch_preserves_free_accounts_when_picker_hides_them() {
         false,
     )
     .unwrap();
-    assert!(switched.restrict_free_accounts);
     assert!(switched.account_ids.contains(&free.id));
+    assert!(!switched.account_ids.contains(&projection.id));
 }
 
 #[test]

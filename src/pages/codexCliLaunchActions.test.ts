@@ -125,8 +125,8 @@ test('failed DeepSeek settings save prevents opening CLI and can be retried', as
 
 test('non-default switch-and-start checks the intended binding in both launch modes', async () => {
   for (const [launchMode, start, terminalPreview, expected] of [
-    ['cli', true, false, [['bind', 'selected-account'], ['start', 'managed', 'selected-account']]],
-    ['app', true, false, [['bind', 'selected-account'], ['start', 'managed', 'selected-account']]],
+    ['cli', true, false, [['start', 'managed', 'selected-account'], ['terminal', 'managed']]],
+    ['app', true, false, [['start', 'managed', 'selected-account']]],
     ['cli', false, false, [['switch', 'managed', 'selected-account']]],
     ['cli', true, true, [['preview', 'selected-account']]],
   ] as const) {
@@ -142,6 +142,7 @@ test('non-default switch-and-start checks the intended binding in both launch mo
         calls.push(['preview', target.bindAccountId]);
       },
       codexInstanceStore: {
+        instances: [{ id: 'managed', launchMode }],
         async updateInstance(payload: { bindAccountId: string }) {
           calls.push(['bind', payload.bindAccountId]);
           return { id: 'managed', launchMode };
@@ -149,9 +150,10 @@ test('non-default switch-and-start checks the intended binding in both launch mo
         async fetchInstances() {},
       },
       codexInstanceService: {
-        async startInstance(id: string, options: { expectedSwitchBinding: string }) {
-          calls.push(['start', id, options.expectedSwitchBinding]);
+        async startInstance(id: string, options: { pendingSwitch: {bindAccountId: string} }) {
+          calls.push(['start', id, options.pendingSwitch.bindAccountId]);
         },
+        async executeCodexInstanceLaunchCommand(id: string) { calls.push(['terminal', id]); },
         async switchInstanceAccount(id: string, binding: string) {
           calls.push(['switch', id, binding]);
           return false;

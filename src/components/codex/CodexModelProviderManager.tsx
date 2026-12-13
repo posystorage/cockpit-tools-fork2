@@ -57,13 +57,14 @@ import {
   getCodexLocalAccessState,
 } from "../../services/codexLocalAccessService";
 import {
+  executeCodexInstanceLaunchCommand,
   listInstances as listCodexInstances,
   openCodexInstanceConfigToml,
   openInstanceWindow as openCodexInstanceWindow,
   startInstance as startCodexInstance,
   switchInstanceAccount,
-  updateInstance as updateCodexInstance,
 } from "../../services/codexInstanceService";
+import { isCodexLaunchUnconfirmed } from "../../utils/codexLaunchConfirmation";
 import {
   addApiKeyToCodexModelProvider,
   cancelCodexModelProviderChatTest,
@@ -3012,6 +3013,11 @@ export function useCodexModelProviderManagerController({
       setRecheckInstanceOnFocus(true);
       await reloadCodexInstances();
     } catch (error) {
+      if (isCodexLaunchUnconfirmed(error)) {
+        setRecheckInstanceOnFocus(true);
+        void reloadCodexInstances();
+        return;
+      }
       setNotice({ tone: "error", text: t("messages.actionFailed", {
         action: t("common.open"),
         error: parseServiceError(error),
@@ -3137,14 +3143,14 @@ export function useCodexModelProviderManagerController({
         const bindAccountId = resolveCodexProviderBindAccountId(account, fallbackBindId);
         let deferred = false;
         if (launchAfterSwitch) {
-          await updateCodexInstance({
-            instanceId: preview.instanceId,
-            bindAccountId,
-            followLocalAccount: false,
-            deferBindAccountApplication: true,
+          const cli = displayInstances.find((item) => item.id === preview.instanceId)?.launchMode === "cli";
+          await startCodexInstance(preview.instanceId, {
+            pendingSwitch: { bindAccountId, launchMode: cli ? "cli" : undefined },
           });
           if (!isCurrent()) return false;
-          await startCodexInstance(preview.instanceId, { expectedSwitchBinding: bindAccountId });
+          if (cli) {
+            await executeCodexInstanceLaunchCommand(preview.instanceId, undefined, undefined, { afterSwitch: true });
+          }
         } else {
           deferred = await switchInstanceAccount(preview.instanceId, bindAccountId);
         }
@@ -3172,6 +3178,11 @@ export function useCodexModelProviderManagerController({
       } catch (err) {
         if (!isCurrent()) return false;
         if (!launchAfterSwitch) throw err;
+        if (isCodexLaunchUnconfirmed(err)) {
+          setProviderLaunchPreview(null);
+          void Promise.all([reloadCurrentAccount(), reloadLocalAccessState(), reloadCodexInstances()]);
+          return false;
+        }
         setNotice({
           tone: "error",
           text: t("codex.modelProviders.enableFailed", {
@@ -3183,6 +3194,7 @@ export function useCodexModelProviderManagerController({
       }
     },
     [
+      displayInstances,
       parseServiceError,
       providerLaunchPreview,
       reloadCurrentAccount,
