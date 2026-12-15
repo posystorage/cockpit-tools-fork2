@@ -34,9 +34,9 @@ test('the complete pinned ModelTrace bank and scorer match their shipped integri
     bytes('LICENSE').toString().replaceAll('\r\n', '\n'));
 });
 
-test('GPT-6.1 Sol selection survives preference restoration and matches the backend allowlist', () => {
-  assert.ok(FINGERPRINT_MODELS.includes('gpt-6.1-sol'));
-  assert.deepEqual(normalizeFingerprintPreferences({ models: ['gpt-6.1-sol'] }).models, ['gpt-6.1-sol']);
+test('GPT-6.1 Sol and GPT-6.3 Astra survive preference restoration and match the backend allowlist', () => {
+  const models = ['gpt-6.1-sol', 'gpt-6.3-astra'];
+  assert.deepEqual(normalizeFingerprintPreferences({ models }).models, models);
   const source = readFileSync(new URL('../src-tauri/src/modules/codex_fingerprint_transport.rs', import.meta.url), 'utf8');
   const allowlist = source.match(/const FINGERPRINT_MODELS: &[\s\S]*?= &\[([\s\S]*?)\];/)?.[1];
   assert.ok(allowlist);

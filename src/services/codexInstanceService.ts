@@ -620,7 +620,8 @@ export async function openSessionLocation(
   });
 }
 
-export type CodexSessionResumeTarget = "recentActivity" | "lastCreated" | "previousDesktopSession" | "specific";
+export type CodexSessionResumeTarget =
+  | "recentActivity" | "lastCreated" | "previousDesktopSession" | "specific" | "allRunning";
 
 export interface CodexSessionResumeSettings {
   enabled: boolean;

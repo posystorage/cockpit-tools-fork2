@@ -10,6 +10,7 @@ const FINGERPRINT_MODELS: &[&str] = &[
     "gpt-6.1-sol",
     "gpt-6.2-sol",
     "gpt-6.2-astra",
+    "gpt-6.3-astra",
 ];
 struct FingerprintRun {
     id: String,
@@ -463,7 +464,7 @@ mod fingerprint_transport_tests {
         assert!(fingerprint_endpoint("file:///tmp/example", "responses").is_err());
         assert!(FINGERPRINT_MODELS.contains(&"gpt-6.1-sol"));
         assert!(!FINGERPRINT_MODELS.contains(&"gpt-5.5"));
-        for model in ["gpt-6.2-sol", "gpt-6.2-astra"] {
+        for model in ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"] {
             assert!(FINGERPRINT_MODELS.contains(&model));
             assert_eq!(fingerprint_response_body(model, "numbers")["model"], model);
         }
