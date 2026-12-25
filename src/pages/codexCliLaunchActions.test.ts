@@ -13,6 +13,9 @@ function harness(overrides: Record<string, any> = {}) {
     cli: [], updates: [], preview: [], intent: [], errors: [],
   };
   const context = vm.createContext({
+    setLaunchPreviewEnvironmentId: () => {}, launchPreviewEnvironmentId: 'local',
+    LOCAL_ENVIRONMENT_ID: 'local', useRemoteEnvironmentStore: { getState: () => ({ activeEnvironmentId: 'local' }) },
+    guideUsed: () => {},
     getCodexSwitchOrLaunchBlockedReason: () => null,
     isCodexWebSessionAccount: () => false,
     isCodexApiKeyAccount: (account: any) => account.api_provider_id === 'deepseek' || account.auth_mode === 'apikey',

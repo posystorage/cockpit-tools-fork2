@@ -87,6 +87,7 @@ async fn select_antigravity_source(
             transport_identity: None,
             official_authorization_revision: None,
             official_registration_id: None,
+            client_tool_search: None,
             official_fallback_registration_id: None,
             official_fallback_authorization_revision: None,
             authorization_scope_fingerprint: None,
@@ -206,6 +207,10 @@ fn acp_pool_models<'a>(
     )
     .into_iter()
     .filter(|member| collection.account_ids.contains(member))
+    .filter(|member| {
+        !key.is_some_and(|key| is_antigravity_api_key_id(&key.id))
+            || member.starts_with(ANTIGRAVITY_ACP_SOURCE_PREFIX)
+    })
     .filter_map(|member| {
         if member.starts_with(WORKBUDDY_ACP_SOURCE_PREFIX) {
             collection.workbuddy_account_models.get_key_value(&member)
@@ -270,7 +275,8 @@ async fn native_acp_pool_selection(
     if !is_acp_pool_model(public_model, key) {
         return None;
     }
-    let workbuddy = public_model.starts_with(WORKBUDDY_ACP_PREFIX) || public_model.contains("/workbuddy/");
+    let workbuddy = !key.is_some_and(|key| is_antigravity_api_key_id(&key.id))
+        && (public_model.starts_with(WORKBUDDY_ACP_PREFIX) || public_model.contains("/workbuddy/"));
     let limit = key.and_then(|key| key.max_reasoning_effort.as_ref());
     let allowed_effort = |effort: &str| {
         limit.is_none_or(|limit| {
@@ -302,8 +308,12 @@ async fn native_acp_pool_selection(
         if workbuddy { "workbuddy_acp_model_unavailable" } else { "antigravity_acp_model_unavailable" },
         "This model has no active account in this API key's pool",
     );
+    // Only discard a previous model's effort when no eligible member offers a selector.
+    let requested_effort = acp_requested_effort(
+        requested_effort,
+        candidates.iter().any(|(_, _, model)| !model.reasoning_efforts.is_empty()),
+    );
     for (_, member, model) in candidates {
-        let requested_effort = requested_effort.filter(|effort| !model.reasoning_efforts.is_empty() || *effort != "none");
         if requested_effort
             .is_some_and(|effort| !model.reasoning_efforts.iter().any(|value| value == effort))
         {
@@ -326,7 +336,9 @@ async fn native_acp_pool_selection(
         } else {
             let source = member.strip_prefix(ANTIGRAVITY_ACP_SOURCE_PREFIX)?;
             let mut selection = select_antigravity_source(source, &format!("{ANTIGRAVITY_ACP_PREFIX}{}", model.id), true).await;
-            if limit.is_some() && requested_effort.is_none() {
+            if let Some(effort) = requested_effort {
+                if let Ok(route) = &mut selection { route.effort = effort.to_owned(); }
+            } else if limit.is_some() {
                 let Some(default) = default else {
                     last_error = native_error(403, "reasoning_effort_unverifiable", "No verified Antigravity reasoning effort is available");
                     continue;
@@ -417,7 +429,11 @@ fn append_acp_pool_catalog(
         let definition = [(slug.clone(), name.clone(), Some(efforts.clone()))];
         let mut item = codex_protocol::build_codex_client_models_response_with_model_definitions_and_reasoning(&definition)
             ["models"][0].clone();
-        apply_acp_window(&mut item, &model);
+        // An empty override otherwise inherits the generic GPT template levels.
+        if efforts.is_empty() {
+            item["supported_reasoning_levels"] = json!([]);
+        }
+        apply_acp_window(&mut item, model.context_window);
         // Retain Codex's user, project and developer messages. ACP supplies its own
         // agent prompt and tool protocol instead of the generic OpenAI model prompt.
         item["model_messages"] = json!({"instructions_template":ACP_CODEX_INSTRUCTIONS});
@@ -446,7 +462,7 @@ fn append_acp_pool_catalog(
                 "display_name":name,"capabilities":["completion","tools"],"supported_endpoints":["responses"],
                 "supports_websockets":true,"supports_images":model.supports_images,"supported_reasoning_levels":efforts,
                 "supports_web_search":model.tool_capabilities.web_search,"supports_parallel_tool_calls":model.tool_capabilities.parallel});
-            apply_acp_window(&mut entry, &model);
+            apply_acp_window(&mut entry, model.context_window);
             data.push(entry);
         }
     }
@@ -467,6 +483,8 @@ mod antigravity_pool_tests {
         let ag = "antigravity-oauth:two".to_owned();
         pool.account_ids = vec![wb.clone(), ag.clone()];
         let mut models = acp_instance_tests::fixture(AcpLaunchPlatform::Workbuddy).acp_models;
+        models[0].reasoning_efforts.clear();
+        models[0].default_reasoning_effort = None;
         models[1].id = "deepseek-v4-pro".into();
         models[1].name = "DeepSeek-V4-Pro".into();
         pool.workbuddy_account_models.insert(wb, models);
@@ -493,6 +511,9 @@ mod antigravity_pool_tests {
             .map(|m| m["id"].as_str().unwrap()).collect::<Vec<_>>(), expected);
         assert!(models.windows(2).all(|m| m[0]["priority"].as_i64().unwrap() < m[1]["priority"].as_i64().unwrap()));
         assert_eq!(models[2]["priority"], 11);
+        assert_eq!(models[5]["supported_reasoning_levels"], json!([]));
+        assert_eq!(models[5]["default_reasoning_level"], Value::Null);
+        assert_eq!(catalog["data"][5]["supported_reasoning_levels"], json!([]));
         assert_eq!(models[6]["default_reasoning_level"], "low");
         for model in &models[..3] {
             assert!(model.get("base_instructions").is_none());

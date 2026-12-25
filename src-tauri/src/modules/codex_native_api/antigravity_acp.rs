@@ -323,15 +323,15 @@ pub(super) fn write_mcp_profile(
     token: &str,
     endpoint: std::net::SocketAddr,
     definitions: &[Value],
-    full_access: bool,
 ) -> Result<(), String> {
     use crate::modules::atomic_write::write_secret_string_atomic;
     let settings_path = root.join("antigravity-acp/settings.json");
     let mut settings: Value =
         serde_json::from_str(&std::fs::read_to_string(&settings_path).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
-    settings["allowNonWorkspaceAccess"] = json!(full_access);
-    // Turbo is a process flag, never a persistent approval default.
+    // A reused profile may have allowed host access on a previous build.
+    // Codex is now the executor even if the client grants full access.
+    settings["allowNonWorkspaceAccess"] = json!(false);
     settings["toolPermission"] = json!("strict");
     // Previous profiles denied native operations before they could be
     // translated. Keep strict ACP approval, remove only our old deny list.
@@ -443,6 +443,19 @@ mod tests {
 
 pub(super) const INDIVIDUAL_QUOTA: &str =
     "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in ";
+
+pub(super) const MISSING_MODEL: &str =
+    "agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_M";
+
+pub(super) fn terminal_notice(text: &str) -> Option<ServiceError> {
+    let text = text.trim();
+    if let Some(id) = text.strip_prefix(MISSING_MODEL).and_then(|s| s.strip_suffix(": model not found")) {
+        if !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit()) {
+            return Some(ServiceError::new(502, "antigravity_model_not_found", text));
+        }
+    }
+    quota_notice(text)
+}
 
 pub(super) fn quota_notice(text: &str) -> Option<ServiceError> {
     static RESET: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||

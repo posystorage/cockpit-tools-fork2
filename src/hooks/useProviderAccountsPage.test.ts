@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { isWorkbuddyAuthError } from '../utils/workbuddyAuth';
 import { deferred, loadHookModule, settlePromises } from '../../tests/helpers/reactHookHarness';
 
 function setup(external = false, importer?: (
@@ -7,6 +8,7 @@ function setup(external = false, importer?: (
 ) => Promise<{ id: string }[]>) {
   const noop = () => {};
   const events: string[] = [];
+  const guided: string[] = [];
   const gate = deferred<void>();
   const activation = deferred<void>();
   const sync = deferred<void>();
@@ -19,6 +21,10 @@ function setup(external = false, importer?: (
   const t = (key: string, options?: { current?: number; total?: number }) =>
     options?.total ? [options.current, options.total].join('/') : key;
   const h = loadHookModule(new URL('./useProviderAccountsPage.ts', import.meta.url), {
+    '../components/account-guide/model': {
+      guideAdded: (platform: string, result: { id: string } | { id: string }[]) =>
+        guided.push(platform + ':' + (Array.isArray(result) ? result[0] : result).id),
+    },
     'react-i18next': { useTranslation: () => ({ t, i18n: { language: 'en' } }) },
     '../utils/accountSyncEvents': {
       normalizeProviderPagePlatformId: () => external ? 'codex' : 'workbuddy',
@@ -47,10 +53,11 @@ function setup(external = false, importer?: (
     './useEnterConfirm': { useEnterConfirm: noop },
     '../components/FileCorruptedModal': {},
     '../components/ModalErrorMessage': { useModalErrorState: () => ({ set: noop }) },
-  }, { document: target, window: target, console: { info: noop, log: noop, warn: noop }, setTimeout });
+  }, { document: target, window: target, console: { error: noop, info: noop, log: noop, warn: noop }, setTimeout });
   let reads = 0;
   const config = {
     platformKey: 'workbuddy',
+    isAuthExpiredError: isWorkbuddyAuthError,
     store: {
       accounts: [],
       fetchAccounts: async () => { if (++reads > 1) await gate.promise; },
@@ -69,12 +76,12 @@ function setup(external = false, importer?: (
     },
   };
   h.render(() => h.exports.useProviderAccountsPage(config));
-  return { h, events, gate, activation, sync, reads: () => reads, scheduled };
+  return { h, events, guided, gate, activation, sync, reads: () => reads, scheduled };
 }
 
 test('provider import and OAuth finish after save even when the list read is pending', async () => {
   for (const tab of ['local', 'paste', 'oauth']) {
-    const { h, events, gate, reads, scheduled } = setup();
+    const { h, events, guided, gate, reads, scheduled } = setup();
     h.flush().openAddModal(tab);
     if (tab === 'local') void h.flush().handleImportFromLocal();
     if (tab === 'paste') {
@@ -84,6 +91,7 @@ test('provider import and OAuth finish after save even when the list read is pen
     h.flush();
     await settlePromises();
     assert.equal(h.flush().addStatus, 'success', tab);
+    assert.deepEqual(guided, ['workbuddy:' + (tab === 'local' ? 'a' : tab === 'paste' ? 'b' : 'c')]);
     assert.equal(h.flush().importing, false, tab);
     if (tab === 'local') {
       assert.deepEqual(events, [], 'other windows should wait for the local index to settle');
@@ -98,11 +106,12 @@ test('provider import and OAuth finish after save even when the list read is pen
 });
 
 test('a failed save remains visible and does not notify other views of a new account', async () => {
-  const { h, events, reads } = setup();
+  const { h, events, guided, reads } = setup();
   h.flush().openAddModal('token');
   h.flush().setTokenInput('fixture');
   await h.flush().handleTokenImport();
   assert.equal(h.flush().addStatus, 'error');
+  assert.deepEqual(guided, []);
   assert.equal(h.flush().importing, false);
   assert.equal(reads(), 1);
   assert.deepEqual(events, []);
@@ -156,6 +165,22 @@ test('JSON import shows progress and refreshes only rows committed before a fail
     assert.equal(reads(), completed ? 2 : 1);
     assert.deepEqual(events, completed ? ['import'] : []);
     gate.resolve();
+    h.unmount();
+  }
+});
+
+test('WorkBuddy refresh distinguishes expired sign-in from ordinary query failures', async () => {
+  for (const [reason, key] of [
+    ['WORKBUDDY_REAUTH_REQUIRED', 'common.shared.quota.authExpired'],
+    [new Error('WORKBUDDY_REAUTH_REQUIRED'), 'common.shared.quota.authExpired'],
+    ['BUDDY_RESOURCE_HTTP: get-user-resource 503', 'common.shared.refreshFailed'],
+  ] as const) {
+    const { h, gate } = setup();
+    const refresh = h.flush().handleRefresh('a');
+    gate.reject(reason);
+    await refresh;
+    assert.equal(h.flush().message.text, key);
+    assert.equal(h.flush().message.tone, 'error');
     h.unmount();
   }
 });

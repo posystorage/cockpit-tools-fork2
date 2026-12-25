@@ -20,13 +20,13 @@ test('the complete pinned ModelTrace bank and scorer match their shipped integri
     ['fingerprint-core.js', referenceMetadata.scorerSha256],
     ['challenge-browser.js', referenceMetadata.challengeSha256],
   ]) assert.equal(hash(bytes(file).toString().replaceAll('\r\n', '\n')), expected);
-  assert.equal(referenceMetadata.sourceCommit, '09a0ae5009d943aa6cb5dd3c914b83b7e70826ac');
+  assert.equal(referenceMetadata.sourceCommit, '9dfc8ae9e6a162b5a7f27e088bf7db7e2ecca6ab');
   assert.equal(bank.models.length, referenceMetadata.modelCount);
   assert.equal(bank.built_at, referenceMetadata.builtAt);
   assert.deepEqual([...bank.v6_portable.present_sources].sort(), bank.models.map((model) => model.id).sort());
   assert.ok(bank.models.some((model) => model.id === 'claude-sonnet-5-5'));
   assert.ok(bank.models.some((model) => model.id === 'claude-haiku-5-5'));
-  for (const id of ['gpt-5.5', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6.2-sol', 'gpt-6.2-astra']) {
+  for (const id of ['gpt-5.5', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.3-astra']) {
     assert.ok(bank.models.some((model) => model.id === id), id);
   }
   assert.deepEqual(Object.keys(bank.calibration).sort(), ['1', '2', '3']);

@@ -48,6 +48,7 @@ test("enabled platform uploads use retry helper and the actual fork tag", () => 
     assert.match(body, /RELEASE_TAG:/);
     assert.match(body, /actions\/checkout@v4/);
     assert.match(body, /actions\/setup-node@v4/);
+    assert.doesNotMatch(body, /STAGED_RELEASE_ID:/);
     assert.match(body, /node scripts\/release\/upload_release_assets\.cjs/);
     if (job !== 'build-macos-universal') {
       assert.match(body, /tauri(?:\.cjs)? build .*--config src-tauri\/tauri\.prebuilt-frontend\.conf\.json/);
@@ -230,4 +231,10 @@ test("Linux AppImage builds exclude host-graphics libwayland libraries", () => {
     major > 2 || (major === 2 && minor >= 12),
     `@tauri-apps/cli ${cliVersion} is too old to honor LINUXDEPLOY_EXCLUDED_LIBRARIES`,
   );
+});
+
+test('draft builds validate the local Windows binaries and never start public staging', () => {
+  const windows = jobBody('build-windows', 'build-macos-aarch64');
+  assert.match(windows, /\$release = "target\/release"\s+\.\/scripts\/release\/verify-windows-runtime\.ps1/);
+  assert.doesNotMatch(workflow, /publish-first|staged_release\.cjs publish|prepare-macos|MAC_DRAFT/);
 });

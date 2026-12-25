@@ -194,6 +194,7 @@ pub fn get_update_runtime_info() -> Result<UpdateRuntimeInfo, String> {
         platform: platform.to_string(),
         linux_install_kind: "disabled".to_string(),
         linux_managed_install_supported: false,
+        windows_portable: cfg!(windows) && crate::modules::linux_updater::get_update_runtime_info().windows_portable,
         updater_target: None,
         macos_translocated: false,
     })

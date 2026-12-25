@@ -333,6 +333,12 @@ fn trusted_preload_source(
         {
             Some(browser_preload::Preload {
                 predictions: profile.native_predictions,
+                ultra_chunk: profile.speed_assets.as_ref().filter(|_| profile.native_fast)
+                    .and_then(|assets| {
+                        let mut shared = assets.hosts.iter().filter(|name| assets.model_queries.contains(name));
+                        let name = shared.next()?;
+                        shared.next().is_none().then(|| format!("app://-/assets/async/{name}"))
+                    }),
                 script: fast::browser_preload_source(
                     profile.native_fast, profile.native_predictions, profile.quota_compat,
                     profile.api_key_auth_verified, api_service, false, &owner,

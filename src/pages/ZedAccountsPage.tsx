@@ -1,3 +1,4 @@
+import { AccountGuide, EmptyGuide } from '../components/account-guide/AccountGuide';
 import { AccountCard } from '../components/platform/AccountAppearance';
 import { ExternalAuthorizationAction } from '../components/authorization/ExternalAuthorizationAction';
 import { AccountOverviewToolbar } from '../components/AccountOverviewToolbar';
@@ -291,6 +292,7 @@ export function ZedAccountsPage() {
     showExportModal,
     closeExportModal,
     exportJsonContent,
+    exportBatch,
     exportJsonHidden,
     toggleExportJsonHidden,
     exportJsonCopied,
@@ -810,7 +812,7 @@ export function ZedAccountsPage() {
             <div className="card-actions">
               <button
                 className="card-action-btn success"
-                onClick={() => handleInjectToVSCode?.(account.id)}
+                data-guide-use={account.id} onClick={() => handleInjectToVSCode?.(account.id)}
                 disabled={injecting === account.id}
                 title={
                   isCurrent
@@ -929,7 +931,7 @@ export function ZedAccountsPage() {
             <div className="action-buttons">
               <button
                 className="action-btn success"
-                onClick={() => handleInjectToVSCode?.(account.id)}
+                data-guide-use={account.id} onClick={() => handleInjectToVSCode?.(account.id)}
                 disabled={injecting === account.id}
                 title={
                   isCurrent
@@ -1185,13 +1187,16 @@ export function ZedAccountsPage() {
         </div>
 
         <div className="toolbar-right">
-          <button
+          <button data-guide-add
             className="btn btn-primary icon-only"
             onClick={() => openAddModal('oauth')}
             title={t('zed.actions.addAccount', '登录 Zed')}
           >
             <Plus size={14} />
           </button>
+          <AccountGuide platform="zed" ready={page.guideReady}
+            accounts={accounts} currentId={currentAccountId} items={filteredAccounts} pagination={pagination}
+            open={showAddModal} close={closeAddModal} busy={addStatus === 'loading'} />
           <button
             className="btn btn-secondary icon-only"
             onClick={handleRefreshAll}
@@ -1274,6 +1279,7 @@ export function ZedAccountsPage() {
             <Plus size={16} />
             {t('common.shared.addAccount', '添加账号')}
           </button>
+          <EmptyGuide platform="zed" />
         </div>
       ) : filteredAccounts.length === 0 ? (
         <div className="empty-state">
@@ -1391,7 +1397,7 @@ export function ZedAccountsPage() {
               </button>
             </div>
 
-            <div className="modal-tabs">
+            <div data-guide-methods className="modal-tabs">
               <button
                 className={`modal-tab ${addTab === 'oauth' ? 'active' : ''}`}
                 onClick={() => openAddModal('oauth')}
@@ -1608,6 +1614,7 @@ export function ZedAccountsPage() {
       )}
 
       <ExportJsonModal
+        batch={exportBatch}
         isOpen={showExportModal}
         title={t('zed.actions.exportTitle', '导出 Zed 账号 JSON')}
         jsonContent={exportJsonContent}

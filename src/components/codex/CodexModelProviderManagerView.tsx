@@ -367,7 +367,7 @@ export function CodexModelProviderManagerView(props: CodexModelProviderManagerVi
               <Bird size={14} />{t("pelican.title")}
             </button>
             <button type="button" className="btn btn-secondary" onClick={() => useCodexFingerprintStore.getState().open()}>
-              <Play size={14} /><span>指纹测智</span>
+              <Play size={14} /><span>指纹测智 (ModelTrace)</span>
             </button>
             <button
               type="button"

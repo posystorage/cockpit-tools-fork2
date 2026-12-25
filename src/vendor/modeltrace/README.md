@@ -1,15 +1,15 @@
 # ModelTrace vendored runtime
 
 Source: https://github.com/xqy2006/ModelTrace
-Commit: 09a0ae5009d943aa6cb5dd3c914b83b7e70826ac (2026-11-25)
+Commit: 9dfc8ae9e6a162b5a7f27e088bf7db7e2ecca6ab
 
 fingerprint-core.js and challenge-browser.js are unmodified upstream browser
 implementations. unified_bank.json is the same reference bank, compacted as JSON.
 The accompanying MIT LICENSE applies to these upstream files. The declarations
 are local integration glue. No credentials or replies are sent to ModelTrace.
 
-The V6 bank contains 22 reference candidates, including GPT-6.1 Sol and Terra
-and GPT-6.2 Sol and Astra. The matching challenge generator, portable scorer
+The V6 bank contains 23 reference candidates, including GPT-6.1 Sol and Terra,
+GPT-6.2 Sol and Astra, and GPT-6.3 Astra. The matching challenge generator, portable scorer
 and full reference bank are versioned together. GPT-5.5 is retained as a
 historical reference and is excluded from the request options.
 

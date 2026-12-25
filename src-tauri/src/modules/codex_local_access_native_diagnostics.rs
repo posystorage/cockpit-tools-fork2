@@ -45,6 +45,7 @@ fn native_diagnostic_detail(
             .into_iter()
             .take(REQUEST_DIAGNOSTICS_MAX_ATTEMPTS)
             .map(|item| CodexLocalAccessRequestAttempt {
+                client_outcome: item.client_outcome,
                 account_quota_note: None,
                 client_reasoning: item.client_reasoning,
                 upstream_reasoning: item.upstream_reasoning,
@@ -143,6 +144,36 @@ fn native_diagnostic_detail(
     };
     detail = normalize_request_diagnostics(detail);
     detail
+}
+
+#[test]
+fn client_outcome_roundtrips_without_payload_capture() {
+    use crate::modules::codex_native_api::diagnostics::{ClientOutcome, DiagnosticAttempt};
+    let mut context = NativeDiagnosticContext::default();
+    context.request_id = "fixture-client-outcome".into();
+    context.started_at_ms = now_ms();
+    context.attempts.push(DiagnosticAttempt {
+        sequence: 1,
+        transport: "http".into(),
+        status: Some(504),
+        client_outcome: Some(ClientOutcome {
+            status: 429,
+            code: "usage_limit_reached".into(),
+            local_rejection: true,
+        }),
+        ..Default::default()
+    });
+    let detail = native_diagnostic_detail(context, false);
+    let id = detail.request_id.clone();
+    let db = Connection::open_in_memory().unwrap();
+    insert_request_diagnostic(&db, detail).unwrap();
+    let saved = read_request_diagnostic(&db, &id).unwrap().unwrap();
+    assert!(saved.payloads.is_empty());
+    assert_eq!(saved.attempts[0].status, Some(504));
+    let final_error = saved.attempts[0].client_outcome.as_ref().unwrap();
+    assert_eq!(final_error.status, 429);
+    assert!(final_error.local_rejection);
+    assert_eq!(final_error.code, "usage_limit_reached");
 }
 
 pub(crate) fn native_rejection_diagnostic(context: NativeDiagnosticContext) -> CodexLocalAccessRequestDetail {
@@ -404,6 +435,8 @@ async fn native_management(
                 &official_plans,
             );
             if !platform_ids.is_empty() {
+                summary["resumeReady"] = Value::Null;
+                summary["resumeResetAt"] = Value::Null;
                 summary["acpPools"] = Value::Array(acp_pool_quota::summaries(&platform_ids, &cooling).await?);
             }
             summary["providerQuotas"] = json!(crate::modules::codex_provider_pool_quota::scoped_rows(
@@ -472,6 +505,10 @@ fn native_quota_summary(
     let (mut weekly_capacity, mut hourly_capacity): (Option<i64>, Option<i64>) = (None, None);
     let mut updated_at = 0;
     let mut stale = false;
+    let mut exhausted = 0;
+    let mut ready = false;
+    let mut mixed = false;
+    let mut earliest: Option<i64> = None;
     let mut plans: std::collections::BTreeMap<String, Value> = std::collections::BTreeMap::new();
     // Group only the key-visible channels. A validated official association
     // contributes display metadata, never another account's channel health.
@@ -531,6 +568,7 @@ fn native_quota_summary(
             .or_insert_with(|| json!({"plan":name,"count":0}));
         plan["count"] = json!(plan["count"].as_u64().unwrap_or(0) + 1);
         if api_key {
+            mixed = true;
             continue;
         }
         count += 1;
@@ -607,6 +645,19 @@ fn native_quota_summary(
                     && account.quota_error.is_none()
             })
         });
+        // Do not infer exhaustion from cooldowns or missing quota. Both windows
+        // must permit a turn, and a reset timestamp alone never triggers a send.
+        if [first, second].into_iter().flatten().any(|(pct, _)| pct == 0) {
+            exhausted += 1;
+            let reset = [
+                (quota.hourly_window_present, quota.hourly_percentage, quota.hourly_reset_time),
+                (quota.weekly_window_present, quota.weekly_percentage, quota.weekly_reset_time),
+            ].into_iter().filter(|(present, pct, _)| *present != Some(false) && *pct == 0)
+                .filter_map(|(_, _, at)| at.filter(|t| *t > now)).max();
+            if let Some(at) = reset { earliest = Some(earliest.map_or(at, |old| old.min(at))); }
+        } else if channel_available {
+            ready = true;
+        }
         if channel_available {
             available += 1;
         } else if channel_cooling {
@@ -653,6 +704,45 @@ fn native_quota_summary(
         response["updatedAt"] = json!(updated_at);
     }
     response["stale"] = json!(stale);
+    if !mixed && !stale && count > 0 && missing == 0 && (ready || exhausted == count) {
+        response["resumeReady"] = json!(ready);
+        response["resumeResetAt"] = json!(earliest);
+    }
     response["plans"] = json!(plans.into_values().collect::<Vec<_>>());
     response
+}
+
+#[test]
+fn quota_resume_requires_fresh_complete_subscription_pool() {
+    let mut account = CodexAccount::new(
+        "a".into(),
+        "fixture@example.invalid".into(),
+        crate::models::codex::CodexTokens {
+            access_token: "fixture".into(),
+            refresh_token: None,
+            id_token: "fixture".into(),
+        },
+    );
+    account.usage_updated_at = Some(1900);
+    account.quota = Some(serde_json::from_value(json!({
+        "hourly_percentage":0, "hourly_window_minutes":10080, "hourly_reset_time":3000,
+        "weekly_percentage":50, "weekly_window_minutes":300
+    })).unwrap());
+    let summary = |accounts: &[CodexAccount], now| {
+        let scope = accounts.iter().map(|account| account.id.clone()).collect::<Vec<_>>();
+        native_quota_summary(&scope, accounts, &HashSet::new(), now, &HashMap::new())
+    };
+    let empty = summary(&[account.clone()], 2000);
+    assert_eq!(empty["resumeReady"], false);
+    assert_eq!(empty["resumeResetAt"], 3000);
+    assert!(summary(&[account.clone()], 3000)["resumeReady"].is_null());
+    let mut other = account.clone();
+    other.id = "b".into();
+    other.quota.as_mut().unwrap().hourly_percentage = 80;
+    assert_eq!(summary(&[account.clone(), other.clone()], 2000)["resumeReady"], true);
+    other.quota = None;
+    assert!(summary(&[account.clone(), other.clone()], 2000)["resumeReady"].is_null());
+    other.auth_mode = CodexAuthMode::Apikey;
+    other.openai_api_key = Some("fixture".into());
+    assert!(summary(&[account, other], 2000)["resumeReady"].is_null());
 }

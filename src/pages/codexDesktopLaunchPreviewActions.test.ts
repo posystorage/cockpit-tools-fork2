@@ -111,6 +111,9 @@ for (const boundary of ['access', 'switch', 'refresh']) {
     };
     const context = {
       activeLaunchPreviewAccount: account, launchPreviewInstanceId: 'old-instance', launchPreviewCliIntent: false,
+      launchPreviewEnvironmentId: 'local', LOCAL_ENVIRONMENT_ID: 'local',
+      guideUsed: () => {},
+      useRemoteEnvironmentStore: { getState: () => ({ activeEnvironmentId: 'local' }) },
       persistCodexLaunchPreviewLastInstanceId() {}, isCodexApiKeyAccount: () => true,
       updateAccountInstanceAccess: operation('access', account), DEFAULT_CODEX_INSTANCE_ID: '__default__',
       resolveCodexProviderBindAccountId: () => 'old-binding',
@@ -134,6 +137,9 @@ test('an account launch already dispatched before closing continues without touc
   let current = true;
   const context = {
     activeLaunchPreviewAccount: { id: 'old-account' }, launchPreviewInstanceId: 'old-instance', launchPreviewCliIntent: false,
+    launchPreviewEnvironmentId: 'local', LOCAL_ENVIRONMENT_ID: 'local',
+    guideUsed: () => {},
+    useRemoteEnvironmentStore: { getState: () => ({ activeEnvironmentId: 'local' }) },
     persistCodexLaunchPreviewLastInstanceId() {}, isCodexApiKeyAccount: () => false,
     DEFAULT_CODEX_INSTANCE_ID: '__default__', resolveCodexProviderBindAccountId: () => 'old-binding',
     codexInstanceStore: {

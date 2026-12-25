@@ -7,3 +7,7 @@ pub const APIKEY_FUN_LEGACY_PROVIDER_BASE_URL: &str = "https://api.apikey.fun/v1
 pub fn normalize_legacy_apikey_fun_url(_raw: &str) -> Option<String> {
     None
 }
+
+pub fn resolve(_raw: &str) -> Option<String> { None }
+
+pub fn normalize_legacy_website(_raw: &str) -> Option<String> { None }

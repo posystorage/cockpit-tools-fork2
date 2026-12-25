@@ -5,7 +5,7 @@ import vm from 'node:vm';
 import ts from 'typescript';
 import type { DownloadEvent } from '@tauri-apps/plugin-updater';
 import { createUpdaterDownloadProgress } from '../src/utils/updaterDownloadProgress';
-import { resolveUpdateApplyFailureMessage } from '../src/utils/updateApplyFailureMessage';
+import { resolveUpdateActionAfterApplyFailure, resolveUpdateApplyFailureMessage, shouldResetPendingUpdateOnApplyFailure } from '../src/utils/updateApplyFailureMessage';
 import * as retry from '../src/utils/updaterRetry';
 import { deferred, settlePromises } from './helpers/reactHookHarness';
 
@@ -83,6 +83,9 @@ function harness(options: {
     UPDATER_RUNTIME_DISABLED: options.runtimeDisabled ?? updaterRuntimeDisabled,
     UPDATE_DOWNLOAD_RETRY_DELAYS_MS: [0], UPDATE_CHECK_RETRY_DELAYS_MS: [],
     updateRuntimeInfoLoaded: true, isLinuxManagedUpdate: false, performance: { now: () => 0 },
+    isLinux: false, isWindowsPlatform: () => true,
+    async loadUpdateRuntimeInfo() { return { platform: 'windows', windows_portable: false }; },
+    canInstallUpdateInAppForRuntime: () => true,
     updatePromptPolicyRef: { current: { enabled: true, revision: 0 } },
     console: { log() {}, warn() {}, error() {} },
     window: { setInterval(callback: () => void) { timers.push(callback); return timers.length; },
@@ -168,8 +171,9 @@ test('install and relaunch failures show the error before recovering the API lis
       setUpdateRetryStatus() {}, writeUpdateLog() {},
       setUpdateDownloadError(value: string) { displayedError = value; },
       sanitizeUpdaterErrorMessage: retry.sanitizeUpdaterErrorMessage,
-      resolveUpdateApplyFailureMessage,
-      updateRuntimeInfo: null,
+      resolveUpdateActionAfterApplyFailure, resolveUpdateApplyFailureMessage, shouldResetPendingUpdateOnApplyFailure,
+      async closeUpdaterHandle(handle: { close(): Promise<void> }) { await handle.close(); },
+      updateRuntimeInfo: null, updateRuntimeInfoRef: { current: null },
       console: { error() {} },
       t: (key: string) => key,
     };

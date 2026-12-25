@@ -22,10 +22,37 @@ const MAX_DEPTH: usize = 48;
 const MAX_NODES: usize = 32_768;
 const MAX_SCHEMA_NODES: usize = 4_096;
 const MAX_STEPS: usize = 100_000;
+const MAX_NAMESPACE_DESCRIPTION_BYTES: usize = 16_384;
 
-fn invalid(message: &'static str) -> ServiceError {
+fn invalid(message: impl Into<String>) -> ServiceError {
     ServiceError::new(400, "workbuddy_delegate_invalid", message)
 }
+
+fn tool_description<'a>(
+    declaration: &'a Value,
+    label: &str,
+    max_bytes: usize,
+) -> Result<&'a str, ServiceError> {
+    let kind = match declaration.get("description") {
+        None => return Ok(""),
+        Some(Value::String(text)) if text.len() <= max_bytes => return Ok(text),
+        Some(Value::String(text)) => {
+            return Err(invalid(format!(
+                "{label}.description: expected at most {max_bytes} UTF-8 bytes, got {} bytes",
+                text.len()
+            )));
+        }
+        Some(Value::Null) => "null",
+        Some(Value::Bool(_)) => "boolean",
+        Some(Value::Number(_)) => "number",
+        Some(Value::Array(_)) => "array",
+        Some(Value::Object(_)) => "object",
+    };
+    Err(invalid(format!(
+        "{label}.description: expected a string, got {kind}"
+    )))
+}
+
 fn limit() -> ServiceError {
     ServiceError::new(
         400,
@@ -111,12 +138,27 @@ fn digest(v: &Value) -> String {
     format!("{:x}", Sha256::digest(canonical(v).to_string().as_bytes()))
 }
 
+// Codex's functions.exec accepts raw source or a pragma line followed by source.
+// Never treat arbitrary client grammars as unrestricted text.
+pub(super) const EXEC_GRAMMAR: &str = r#"start: pragma_source | plain_source
+pragma_source: PRAGMA_LINE NEWLINE SOURCE
+plain_source: SOURCE
+
+PRAGMA_LINE: /[ \t]*\/\/ @exec:[^\r\n]*/
+NEWLINE: /\r?\n/
+SOURCE: /[\s\S]+/"#;
+
+fn codex_exec_grammar(grammar: &str) -> bool {
+    grammar.trim().lines().map(str::trim).eq(EXEC_GRAMMAR.lines())
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Tool {
     alias: String,
     name: String,
     namespace: Option<String>,
     custom: bool,
+    exec_grammar: bool,
     description: String,
     namespace_description: Option<std::sync::Arc<str>>,
     deferred: bool,
@@ -307,17 +349,14 @@ impl ToolCatalog {
             if !identifier(namespace) {
                 return Err(invalid("Invalid tool namespace"));
             }
-            if declaration
-                .get("description")
-                .is_some_and(|v| v.as_str().is_none_or(|s| s.len() > 16_384))
-            {
-                return Err(invalid("Invalid namespace description"));
-            }
+            let description =
+                tool_description(declaration, namespace, MAX_NAMESPACE_DESCRIPTION_BYTES)?;
             let children = declaration
                 .get("tools")
                 .and_then(Value::as_array)
                 .ok_or_else(|| invalid("Namespace tools must be an array"))?;
-            let parent = declaration["description"].as_str().filter(|s| !s.is_empty()).map(std::sync::Arc::<str>::from);
+            let parent =
+                (!description.is_empty()).then(|| std::sync::Arc::<str>::from(description));
             for child in children {
                 self.add(
                     child,
@@ -371,12 +410,10 @@ impl ToolCatalog {
                 return Err(invalid("Invalid tool boolean field"));
             }
         }
-        let mut description = match declaration.get("description") {
-            Some(Value::String(s)) if s.len() <= 16_384 => s.clone(),
-            None => String::new(),
-            _ => return Err(invalid("Invalid tool description")),
-        };
         let custom = kind == "custom";
+        let label = namespace.as_ref().map_or_else(|| name.to_owned(), |ns| format!("{ns}.{name}"));
+        let mut description = tool_description(declaration, &label, MAX_BYTES)?.to_owned();
+        let mut exec_grammar = false;
         let schema = if custom {
             if declaration.get("parameters").is_some() || declaration.get("strict").is_some() {
                 return Err(invalid("Custom tools cannot have function parameters"));
@@ -387,21 +424,36 @@ impl ToolCatalog {
                     .ok_or_else(|| invalid("Invalid custom tool format"))?;
                 if format["type"] == "text" {
                     only(o, &["type"])?;
-                } else if name == "apply_patch" && format["type"] == "grammar" && format["syntax"] == "lark" {
+                } else if format["type"] == "grammar" && format["syntax"] == "lark"
+                    && (name == "apply_patch" || (namespace.as_deref() == Some("functions") && name == "exec"))
+                {
                     only(o, &["type", "syntax", "definition"])?;
-                    let grammar = text(format, "definition")?;
+                    let grammar = format["definition"].as_str().unwrap_or_default();
                     if grammar.len() > 16_384 {
                         return Err(limit());
                     }
-                    // The ACP transport accepts a text argument. Codex's
-                    // patch executor remains responsible for parsing it.
-                    description.push_str("\n\nThe input must match this Codex patch grammar:\n");
+                    exec_grammar = name == "exec";
+                    if grammar.is_empty() || (exec_grammar && !codex_exec_grammar(grammar)) {
+                        return Err(ServiceError::new(400, "workbuddy_delegate_invalid",
+                            format!("{label}.format.definition: Unsupported custom tool grammar")));
+                    }
+                    // The client owns execution. ACP transports the original source verbatim.
+                    description.push_str(if exec_grammar {
+                        "\n\nThe input must match this Codex exec grammar:\n"
+                    } else {
+                        "\n\nThe input must match this Codex patch grammar:\n"
+                    });
                     description.push_str(grammar);
                 } else {
-                    return Err(invalid("Unsupported custom tool format"));
+                    return Err(ServiceError::new(400, "workbuddy_delegate_invalid",
+                        format!("{label}.format: Unsupported custom tool format")));
                 }
             }
-            json!({"type":"object","properties":{"input":{"type":"string"}},"required":["input"],"additionalProperties":false})
+            let mut schema = json!({"type":"object","properties":{"input":{"type":"string"}},"required":["input"],"additionalProperties":false});
+            if exec_grammar {
+                schema["properties"]["input"]["minLength"] = json!(1);
+            }
+            schema
         } else {
             if declaration.get("format").is_some() {
                 return Err(invalid("Function tools cannot have custom format"));
@@ -411,7 +463,7 @@ impl ToolCatalog {
                 .cloned()
                 .unwrap_or_else(|| json!({"type":"object"}))
         };
-        check_schema(&schema)?;
+        check_schema_for(&schema, Some(&label))?;
         let alias = format!("codex_{}", &digest(&json!([kind, namespace, name]))[..32]);
         if self.tools.contains_key(&alias) {
             return Err(invalid("Duplicate tool identity"));
@@ -423,6 +475,7 @@ impl ToolCatalog {
                 name: name.to_owned(),
                 namespace,
                 custom,
+                exec_grammar,
                 description,
                 namespace_description,
                 deferred: false,
@@ -597,6 +650,12 @@ impl ToolCatalog {
             .ok_or_else(|| invalid("Delegate input is missing"))?;
         if !input.is_object() {
             return Err(invalid("Delegate input must be an object"));
+        }
+        if tool.exec_grammar {
+            let source = input["input"].as_str().unwrap_or_default().trim_start_matches([' ', '\t']);
+            if source.starts_with("// @exec:") && !source.split_once('\n').is_some_and(|(_, body)| !body.is_empty()) {
+                return Err(invalid("functions.exec.input: expected source after @exec pragma"));
+            }
         }
         let input = tool.arguments(input);
         validate_schema(&tool.schema, &input).map_err(|mut error| {
@@ -835,10 +894,16 @@ fn schema_count(value: &Value) -> Result<u64, ServiceError> {
         .ok_or_else(|| invalid("Invalid schema size bound"))
 }
 fn check_schema(root: &Value) -> Result<(), ServiceError> {
+    check_schema_for(root, None)
+}
+
+fn check_schema_for(root: &Value, tool: Option<&str>) -> Result<(), ServiceError> {
     bounded(root)?;
-    fn check(
-        root: &Value,
-        value: &Value,
+    fn check<'a>(
+        root: &'a Value,
+        value: &'a Value,
+        path: &mut Vec<&'a str>,
+        tool_schema: bool,
         depth: usize,
         nodes: &mut usize,
         references: &mut BTreeSet<String>,
@@ -854,23 +919,26 @@ fn check_schema(root: &Value) -> Result<(), ServiceError> {
             .as_object()
             .ok_or_else(|| invalid("Schema must be an object or boolean"))?;
         for (key, value) in object {
+            path.push(if identifier(key) || key.starts_with('$') && identifier(&key[1..]) { key } else { "?" });
             match key.as_str() {
                 "$ref" => {
                     let target = reference(root, value)?;
                     if references.insert(value.as_str().unwrap().to_owned()) {
-                        check(root, target, depth + 1, nodes, references)?;
+                        check(root, target, path, tool_schema, depth + 1, nodes, references)?;
                     }
                 }
                 "$defs" | "definitions" | "properties" => {
                     let schemas = value
                         .as_object()
                         .ok_or_else(|| invalid("Schema map must be an object"))?;
-                    for child in schemas.values() {
-                        check(root, child, depth + 1, nodes, references)?;
+                    for (name, child) in schemas {
+                        path.push(if identifier(name) { name } else { "?" });
+                        check(root, child, path, tool_schema, depth + 1, nodes, references)?;
+                        path.pop();
                     }
                 }
                 "additionalProperties" | "items" | "not" => {
-                    check(root, value, depth + 1, nodes, references)?
+                    check(root, value, path, tool_schema, depth + 1, nodes, references)?
                 }
                 "anyOf" | "oneOf" | "allOf" => {
                     let schemas = value
@@ -878,7 +946,7 @@ fn check_schema(root: &Value) -> Result<(), ServiceError> {
                         .filter(|a| !a.is_empty())
                         .ok_or_else(|| invalid("Schema alternatives must be a nonempty array"))?;
                     for child in schemas {
-                        check(root, child, depth + 1, nodes, references)?;
+                        check(root, child, path, tool_schema, depth + 1, nodes, references)?;
                     }
                 }
                 "type" => {
@@ -945,6 +1013,13 @@ fn check_schema(root: &Value) -> Result<(), ServiceError> {
                         return Err(invalid("Unsupported or nonpositive schema multipleOf"));
                     }
                 }
+                // Annotation only. Preserve it in the advertised schema and still
+                // validate the original field type and every other constraint.
+                "encrypted" if tool_schema && matches!(path.as_slice(), [.., "properties", _, "encrypted"]) => {
+                    if !value.is_boolean() {
+                        return Err(invalid("Schema annotation must be boolean"));
+                    }
+                }
                 "uniqueItems" | "deprecated" | "readOnly" | "writeOnly" => {
                     if !value.is_boolean() {
                         return Err(invalid("Schema annotation must be boolean"));
@@ -973,10 +1048,18 @@ fn check_schema(root: &Value) -> Result<(), ServiceError> {
                     ))
                 }
             }
+            path.pop();
         }
         Ok(())
     }
-    check(root, root, 0, &mut 0, &mut BTreeSet::from(["#".to_owned()]))
+    let mut path = vec!["parameters"];
+    check(root, root, &mut path, tool.is_some(), 0, &mut 0, &mut BTreeSet::from(["#".to_owned()]))
+        .map_err(|mut error| {
+            if let Some(name) = tool {
+                error.message = format!("{name}.{}: {}", path.join("."), error.message);
+            }
+            error
+        })
 }
 fn validate_schema(root: &Value, input: &Value) -> Result<(), ServiceError> {
     bounded(input)?;
@@ -1244,7 +1327,7 @@ pub(super) fn message_text(item: &Value) -> Result<Vec<&str>, ServiceError> {
     }
     Ok(texts)
 }
-fn check_item(item: &Value) -> Result<(), ServiceError> {
+pub(super) fn check_item(item: &Value) -> Result<(), ServiceError> {
     if !item.is_object() {
         return Err(invalid("Input item must be an object"));
     }
@@ -1300,6 +1383,47 @@ pub(super) fn switch_notice(item: &Value) -> bool {
                 .is_some_and(|s|s.starts_with("[Cockpit] ")))
 }
 
+// Codex schedules are inbound turns. They use the function output envelope
+// without a matching call, unlike actual tool receipts (which must keep IDs).
+fn automation_heartbeat(item: &Value) -> Option<&str> {
+    if item["type"] != "function_call_output" || item["namespace"] != "agent"
+        || item["name"] != "automation_run" || !item["call_id"].is_null()
+    {
+        return None;
+    }
+    item["output"]
+        .as_str()
+        .filter(|s| super::responses_host_results::is_automation_run_output(s))
+}
+
+// A cross-thread delegation is an incoming message, not a receipt from a
+// tool run by this thread. Keep the original envelope as plain user text.
+fn thread_delegation(item: &Value) -> Option<&str> {
+    if item["type"] != "function_call_output"
+        || item["namespace"] != "codex_app"
+        || !matches!(item["name"].as_str(), Some("create_thread" | "send_message_to_thread"))
+        || item.get("call_id").is_some()
+    {
+        return None;
+    }
+    let text = item["output"].as_str()?;
+    let payload = text.trim().strip_prefix("<codex_delegation>")?.strip_suffix("</codex_delegation>")?;
+    (!payload.trim().is_empty()).then_some(text)
+}
+
+fn heartbeat_rules(item: &Value) -> bool {
+    item["role"] == "developer" && message_text(item).is_ok_and(|parts| {
+        matches!(parts.as_slice(), [text] if text.trim().starts_with("<heartbeat_instructions>")
+            && text.trim().ends_with("</heartbeat_instructions>"))
+    })
+}
+
+// Codex may send declarations anywhere in the input. They are promoted
+// separately from the unmodified request and never represent a turn or receipt.
+fn additional_tools(item: &Value) -> bool {
+    item["type"] == "additional_tools" && item["tools"].is_array() && item.get("call_id").is_none()
+}
+
 pub(super) fn input_items(body: &Value) -> Result<Vec<Value>, ServiceError> {
     // Tool schemas are checked individually, independent of the size of
     // the chat history. Retain the transport budget for the whole request.
@@ -1317,7 +1441,39 @@ pub(super) fn input_items(body: &Value) -> Result<Vec<Value>, ServiceError> {
         .as_array()
         .ok_or_else(|| invalid("Responses input must be text or an array"))?;
     let mut normalized = Vec::with_capacity(items.len());
-    for original in items {
+    let antigravity = super::antigravity_acp::is_model(body);
+    let acp = antigravity || super::workbuddy_delegate::is_workbuddy_model(body);
+    let mut superseded_rules_end = 0;
+    for (index, original) in items.iter().enumerate() {
+        if antigravity && additional_tools(original) {
+            continue;
+        }
+        if index < superseded_rules_end && heartbeat_rules(original) {
+            continue;
+        }
+        if let Some(text) = acp.then(|| automation_heartbeat(original)).flatten() {
+            // After a failed schedule Codex can resend the trigger and its
+            // developer instructions immediately before a manual retry. Never
+            // submit those as a second active task. Keep unrelated context.
+            let next = index + 1 + items[index + 1..].iter()
+                .take_while(|v| context_message(v) || additional_tools(v))
+                .count();
+            if items.get(next).is_some_and(|v| v["role"] == "user"
+                || v["type"] == "agent_message" || automation_heartbeat(v).is_some()
+                || thread_delegation(v).is_some())
+            {
+                superseded_rules_end = next;
+                continue;
+            }
+            normalized.push(json!({"type":"message","role":"user",
+                "content":[{"type":"input_text","text":text}]}));
+            continue;
+        }
+        if let Some(text) = acp.then(|| thread_delegation(original)).flatten() {
+            normalized.push(json!({"type":"message","role":"user",
+                "content":[{"type":"input_text","text":text}]}));
+            continue;
+        }
         let mut item = original.clone();
         // Codex dispatches subagent tasks and follow-ups as AgentMessage.
         // Retain author/recipient for history identity, never infer a privileged role.
@@ -1391,6 +1547,13 @@ pub(super) fn user_delta(items: &[Value]) -> bool {
 pub(super) fn standalone_question(body: &Value) -> bool {
     body["previous_response_id"].as_str().is_some_and(|id| id.starts_with("resp_wb_"))
         && (body["input"].is_string() || body["input"].as_array().is_some_and(|items| {
+            if super::antigravity_acp::is_model(body) && items.iter().any(additional_tools) {
+                // Ignore only declarations. An unmatched call or result can
+                // never authorize abandoning a previous response reference.
+                let mut turns = items.iter().filter(|item| !additional_tools(item) && !context_message(item));
+                return turns.next().is_some_and(|item| user_delta(std::slice::from_ref(item)))
+                    && turns.next().is_none();
+            }
             user_delta(items) && items.iter().all(|item| item.get("call_id").is_none())
         }))
 }
@@ -1660,6 +1823,132 @@ pub(super) fn response_events(document: &Value) -> Result<String, ServiceError> 
 mod client_input_tests {
     use super::*;
 
+    fn assert_automation_turn(model: &str) {
+        let text = "<heartbeat><instructions>probe</instructions></heartbeat>";
+        let event = json!({"type":"function_call_output","namespace":"agent","name":"automation_run","output":text});
+        let parse = |event: Value| input_items(&json!({"model":model,"input":[event]}));
+        let items = parse(event.clone()).unwrap();
+        assert!(user_delta(&items));
+        assert_eq!(user_prompt(&items).unwrap(), text);
+        assert!(tool_results(&items).unwrap().is_empty());
+        for (field, value) in [
+            ("type", "custom_tool_call_output"),
+            ("namespace", "other"),
+            ("name", "another"),
+            ("output", "plain text"),
+            ("output", "<heartbeat>unfinished"),
+            ("call_id", ""),
+        ] {
+            let mut invalid = event.clone();
+            invalid[field] = json!(value);
+            assert!(parse(invalid).is_err());
+        }
+        let mut receipt = event.clone();
+        receipt["call_id"] = json!("call_1");
+        let call = json!({"type":"function_call","namespace":"agent","name":"automation_run",
+            "call_id":"call_1","arguments":"{}"});
+        let items = input_items(&json!({"model":model,"input":[call, receipt]})).unwrap();
+        assert_eq!(items, vec![call, receipt]);
+        assert!(!fresh_user_turn(&items));
+        assert_eq!(tool_results(&items).unwrap()[0].0, "call_1");
+    }
+
+    fn assert_automation_history(model: &str) {
+        let make = |s: &str| json!({"type":"function_call_output","namespace":"agent",
+            "name":"automation_run","output":format!("<heartbeat>{s}</heartbeat>")});
+        let items = input_items(&json!({"model":model,"input":[
+            make("old"),{"role":"assistant","content":"finished"},make("interrupted"),
+            {"role":"developer","content":"<heartbeat_instructions>old rules</heartbeat_instructions>"},
+            make("new"),{"role":"developer","content":"new rules"}
+        ]})).unwrap();
+        assert_eq!(items.len(),4);
+        let (history, turn) = recovery_turn(&items).unwrap();
+        assert_eq!(history.len(),2);
+        assert_eq!(user_prompt(turn).unwrap(), "<heartbeat>new</heartbeat>");
+        assert_eq!(turn[1]["content"], "new rules");
+    }
+
+    #[test]
+    fn antigravity_automation_preserves_turns_and_receipts() {
+        assert_automation_turn("antigravity/fixture-model");
+        assert_automation_history("antigravity/fixture-model");
+    }
+
+    #[test]
+    fn workbuddy_automation_preserves_turns_and_receipts() {
+        assert_automation_turn("workbuddy/fixture-model");
+        assert_automation_history("workbuddy/fixture-model");
+    }
+
+    #[test]
+    fn automation_without_an_acp_model_still_requires_a_call_id() {
+        let event = json!({"type":"function_call_output","namespace":"agent",
+            "name":"automation_run","output":"<heartbeat>probe</heartbeat>"});
+        assert!(input_items(&json!({"model":"other/fixture-model","input":[event]})).is_err());
+    }
+
+    #[test]
+    fn workbuddy_automation_manual_retry_keeps_unrelated_context() {
+        let context = json!({"role":"developer","content":"environment"});
+        let retry = json!({"role":"user","content":"manual retry"});
+        let items = input_items(&json!({"model":"workbuddy/fixture-model","input":[
+            {"type":"function_call_output","namespace":"agent","name":"automation_run",
+             "output":"<heartbeat>interrupted</heartbeat>"},
+            {"role":"developer","content":"<heartbeat_instructions>old rules</heartbeat_instructions>"},
+            context, retry
+        ]})).unwrap();
+        assert_eq!(items, vec![context, retry]);
+    }
+
+    #[test]
+    fn codex_delegation_preserves_user_history_and_real_tool_receipts() {
+        let text = "<codex_delegation>\n<source_thread_id>thread</source_thread_id>\n<input>hello</input>\n</codex_delegation>";
+        for model in ["antigravity/gemini-4-neon", "workbuddy/fixture-model"] {
+            for name in ["create_thread", "send_message_to_thread"] {
+                let mut event = json!({"type":"function_call_output","namespace":"codex_app",
+                    "name":name,"output":text});
+                let items = input_items(&json!({"model":model,"input":[event]})).unwrap();
+                assert!(user_delta(&items));
+                assert_eq!(user_prompt(&items).unwrap(), text);
+                assert!(tool_results(&items).unwrap().is_empty());
+
+                let items = input_items(&json!({"model":model,"input":[event,
+                    {"role":"assistant","content":"done"},{"role":"user","content":"follow up"}]})).unwrap();
+                let (history, turn) = recovery_turn(&items).unwrap();
+                assert_eq!(user_prompt(history).unwrap(), text);
+                assert_eq!(user_prompt(turn).unwrap(), "follow up");
+
+                event["call_id"] = json!("call_1");
+                let call = json!({"type":"function_call","namespace":"codex_app","name":name,
+                    "call_id":"call_1","arguments":"{}"});
+                let items = input_items(&json!({"model":model,"input":[call,event]})).unwrap();
+                assert_eq!(items, vec![call, event]);
+            }
+        }
+    }
+
+    #[test]
+    fn codex_delegation_rejects_other_or_malformed_unpaired_outputs() {
+        let text = "<codex_delegation>task</codex_delegation>";
+        let event = json!({"type":"function_call_output","namespace":"codex_app",
+            "name":"create_thread","output":text});
+        assert!(input_items(&json!({"model":"other/model","input":[event]})).is_err());
+        for (field, value) in [
+            ("type", "custom_tool_call_output"),
+            ("namespace", "other"),
+            ("name", "other"),
+            ("output", "plain text"),
+            ("output", "<codex_delegation>unfinished"),
+            ("output", "<codex_delegation> </codex_delegation>"),
+            ("output", "<codex_delegation>task</codex_delegation>extra"),
+            ("call_id", ""),
+        ] {
+            let mut invalid = event.clone();
+            invalid[field] = json!(value);
+            assert!(input_items(&json!({"model":"antigravity/gemini-4-carbon","input":[invalid]})).is_err());
+        }
+    }
+
     #[test]
     fn codex_subagent_dispatch_and_followup_are_plain_user_turns() {
         let mut body = json!({"input":[{"type":"agent_message","author":"root","recipient":"worker",
@@ -1708,4 +1997,19 @@ mod client_input_tests {
         assert!(validate_schema(&schema,&json!({"url":"relative"})).is_err());
         assert!(check_schema(&json!({"pattern":"["})).is_err());
     }
+}
+
+#[cfg(test)]
+#[path = "acp_codex_tools_tests.rs"]
+mod acp_codex_tools_tests;
+
+#[test]
+fn regression_delegate_long_description() {
+    let description = "文".repeat(7286);
+    let mut tools = serde_json::json!([{"type":"function","name":"exec","description":description,"parameters":{"type":"object","properties":{}}}]);
+    assert!(ToolCatalog::from_tools(Some(&tools)).is_ok());
+    tools[0]["description"] = Value::String("a".repeat(MAX_BYTES + 1));
+    assert!(ToolCatalog::from_tools(Some(&tools)).is_err());
+    tools[0]["description"] = Value::Bool(true);
+    assert!(ToolCatalog::from_tools(Some(&tools)).is_err());
 }

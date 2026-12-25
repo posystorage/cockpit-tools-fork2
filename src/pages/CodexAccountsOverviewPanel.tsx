@@ -1,3 +1,5 @@
+import { CodexSwitchThresholds } from '../components/codex/CodexSwitchThresholds';
+import { AccountGuide, EmptyGuide } from '../components/account-guide/AccountGuide';
 import { CodexAcpPoolQuota } from "../components/codex/CodexAcpPoolQuota";
 import { AccountOverviewToolbar } from '../components/AccountOverviewToolbar';
 import { ResponsiveDisclosure } from '../components/ResponsiveDisclosure';
@@ -210,6 +212,7 @@ export function CodexAccountsOverviewPanel(
     localAccessModalMode,
     localAccessMemberAccounts,
     localAccessHealthAccounts,
+    localAccessAccountPoolHealthSummary,
     localAccessUnconfirmedAccountIds,
     localAccessMemberView,
     localAccessModalSelectedIds,
@@ -309,7 +312,7 @@ export function CodexAccountsOverviewPanel(
     showAddToCodexGroupModal,
     showCodexGroupModal,
     showCustomSortModal,
-    showExportModal,
+    showExportModal, exportBatch,
     showLocalAccessHealthModal,
     showLocalAccessHideConfirm,
     showLocalAccessModal,
@@ -333,7 +336,6 @@ export function CodexAccountsOverviewPanel(
     togglePrivacyMode,
     toggleTagFilterValue,
     updateActiveAccountNoteForm,
-    viewMode,
   } = props;
   const tagLayout = useCodexTagGroupLayout(paginatedGroupedAccounts, availableTags);
   const renderTagGroupHeader = (groupKey: string, totalCount: number, index: number) => {
@@ -392,7 +394,26 @@ export function CodexAccountsOverviewPanel(
   const resetCreditDialogRef = useRef<HTMLDivElement>(null);
   useModalFocusTrap(resetCreditDialogRef, Boolean(resetCreditConfirmAccount));
   const [recycleBinOpen, setRecycleBinOpen] = useState(false);
-  const recycleBinButton = <AccountRecycleBinButton onOpen={() => setRecycleBinOpen(true)} />;
+  const recycleBinButton = <AccountRecycleBinButton key="recycle" onOpen={() => setRecycleBinOpen(true)} />;
+  const [compactToolbar, setCompactToolbar] = useState(false);
+  const hasOverviewToolbar = overviewAccounts.length > 0 || codexGroups.length > 0;
+  const secondaryActions = [
+    <button type="button" key="modeltrace" className="btn btn-secondary" onClick={() => useCodexFingerprintStore.getState().open()}>
+      <Play size={14} /><span>指纹测智 (ModelTrace)</span>
+    </button>,
+    <button type="button" key="test" className="btn btn-secondary" onClick={() => useCodexPelicanStore.getState().open([...selected])}>
+      <Play size={14} /><span>{t('pelican.title')}</span>
+    </button>,
+    recycleBinButton,
+    hasDetectableFullQuotaWakeupAccounts && (
+      <button type="button" key="wake" className="btn btn-secondary codex-overview-full-quota-wakeup-btn"
+        onClick={openFullQuotaWakeupTestModal}
+        title={t("codex.wakeup.fullQuotaActionTitle")}>
+        <Power size={14} />
+        <span>{t("codex.wakeup.fullQuotaAction")}</span>
+      </button>
+    ),
+  ];
   useEffect(() => {
     const reload = () => { void reloadCodexGroups(); };
     window.addEventListener(PELICAN_GROUPS_CHANGED, reload);
@@ -420,7 +441,7 @@ export function CodexAccountsOverviewPanel(
             </div>
           )}
 
-          <AccountOverviewToolbar>
+          <AccountOverviewToolbar className="codex-overview-tools" compactBelow={920} onCompactChange={setCompactToolbar}>
             <div className="toolbar-left">
               <div className="search-box">
                 <Search size={16} className="search-icon" />
@@ -475,11 +496,12 @@ export function CodexAccountsOverviewPanel(
                     className={`tag-filter-btn ${tagFilter.length > 0 ? "active" : ""}`}
                     onClick={() => setShowTagFilter((prev) => !prev)}
                     aria-label={t("accounts.filterTags", "标签筛选")}
+                    title={t("accounts.filterTags", "标签筛选")}
                   >
                     <Tag size={14} />
-                    {tagFilter.length > 0
+                    <span className={tagFilter.length ? undefined : "codex-overview-tag-label"}>{tagFilter.length > 0
                       ? `${t("accounts.filterTagsCount", "标签")}(${tagFilter.length})`
-                      : t("accounts.filterTags", "标签筛选")}
+                      : t("accounts.filterTags", "标签筛选")}</span>
                   </button>
                   {showTagFilter && (
                     <div
@@ -602,13 +624,16 @@ export function CodexAccountsOverviewPanel(
               </ResponsiveDisclosure>
             </div>
             <div className="toolbar-right">
-              <button
+              <button data-guide-add
                 className="btn btn-primary icon-only"
                 onClick={() => openCodexAddModal("tempLogin")}
                 title={t("common.shared.addAccount", "添加账号")}
               >
                 <Plus size={14} />
               </button>
+              <AccountGuide platform="codex" active={props.active} ready={page.guideReady}
+                accounts={accounts} currentId={overviewCurrentAccountId} items={props.filteredAccounts} pagination={pagination}
+                open={props.showAddModal || props.batchImportOpen} close={props.closeCodexAddModal} busy={props.importing || props.addStatus === 'loading'} />
               <button
                 className="btn btn-secondary icon-only"
                 onClick={() => { void planOverview.reload(); handleRefreshAll(); }}
@@ -621,6 +646,7 @@ export function CodexAccountsOverviewPanel(
                 />
               </button>
               <ResponsiveDisclosure>
+                {compactToolbar && hasOverviewToolbar && secondaryActions}
                 <button
                   type="button"
                   className="btn btn-secondary icon-only"
@@ -671,7 +697,7 @@ export function CodexAccountsOverviewPanel(
             </div>
           </AccountOverviewToolbar>
 
-          {(overviewAccounts.length > 0 || codexGroups.length > 0) && (
+          {hasOverviewToolbar && (
             <div className="codex-overview-selection-bar account-selection-toolbar has-middle codex-overview-account-toolbar">
               <div className="codex-overview-selection-left">
                 <label className="codex-overview-select-all">
@@ -735,7 +761,7 @@ export function CodexAccountsOverviewPanel(
                 <PlatformGroupTabs
                   groups={codexGroups}
                   activeGroupId={activeGroupId}
-                  accounts={accounts}
+                  accounts={overviewAccounts}
                   onSelectGroup={(groupId) => {
                     if (groupId === null) {
                       handleLeaveGroup();
@@ -752,29 +778,7 @@ export function CodexAccountsOverviewPanel(
               </div>
 
               <div className="codex-overview-selection-actions">
-                <button type="button" className="btn btn-secondary" onClick={() => useCodexFingerprintStore.getState().open()}>
-                  <Play size={14} /><span>指纹测智</span>
-                </button>
-                <button type="button" className="btn btn-secondary" onClick={() => useCodexPelicanStore.getState().open([...selected])}>
-                  <Play size={14} /><span>{t('pelican.title')}</span>
-                </button>
-                {recycleBinButton}
-                {hasDetectableFullQuotaWakeupAccounts && (
-                  <button
-                    type="button"
-                    className="btn btn-secondary codex-overview-full-quota-wakeup-btn"
-                    onClick={openFullQuotaWakeupTestModal}
-                    title={t(
-                      "codex.wakeup.fullQuotaActionTitle",
-                      "打开账号唤醒测试，账号默认按 5h 额度从高到低排序。",
-                    )}
-                  >
-                    <Power size={14} />
-                    <span>
-                      {t("codex.wakeup.fullQuotaAction", "唤醒账号")}
-                    </span>
-                  </button>
-                )}
+                {!compactToolbar && secondaryActions}
                 {errorAccountIds.length > 0 && (
                   <button
                     className="btn btn-danger icon-only codex-overview-clear-error-btn"
@@ -850,6 +854,7 @@ export function CodexAccountsOverviewPanel(
                   <Plus size={16} />
                   {t("common.shared.addAccount", "添加账号")}
                 </button>
+                <EmptyGuide platform="codex" />
                 {recycleBinButton}
                 <button
                   className="btn btn-secondary"
@@ -1001,7 +1006,7 @@ export function CodexAccountsOverviewPanel(
                     </div>
                   )}
                 </>
-              ) : viewMode === "grid" ? (
+              ) : overviewLayoutMode === "grid" ? (
                 <div className="grid-view-container">
                   {!showOverviewSelectionBar &&
                     paginatedAccounts.length > 0 && (
@@ -1064,10 +1069,11 @@ export function CodexAccountsOverviewPanel(
                     </div>
                   )}
                   <div className="account-table-container grouped">
-                    <table className="account-table">
+                    <table className="account-table codex-overview-table">
+                      <caption>{t('common.scrollHorizontally')}</caption>
                       <thead>
                         <tr>
-                          <th style={{ width: 40 }}>
+                          <th className="codex-col-select">
                             {showOverviewSelectionBar ? null : (
                               <input
                                 type="checkbox"
@@ -1077,13 +1083,13 @@ export function CodexAccountsOverviewPanel(
                               />
                             )}
                           </th>
-                          <th style={{ width: 260 }}>
+                          <th className="codex-col-account">
                             {t("common.shared.columns.email", "账号")}
                           </th>
-                          <th style={{ width: 140 }}>
+                          <th className="codex-col-plan">
                             {t("common.shared.columns.plan", "订阅")}
                           </th>
-                          <th style={{ width: 150 }}>
+                          <th className="codex-col-subscription">
                             {t("codex.subscription.column", "订阅信息")}
                           </th>
                           <th>{t("accounts.columns.quota", "配额状态")}</th>
@@ -1117,10 +1123,11 @@ export function CodexAccountsOverviewPanel(
                     </div>
                   )}
                   <div className="account-table-container">
-                    <table className="account-table">
+                    <table className="account-table codex-overview-table">
+                      <caption>{t('common.scrollHorizontally')}</caption>
                       <thead>
                         <tr>
-                          <th style={{ width: 40 }}>
+                          <th className="codex-col-select">
                             {showOverviewSelectionBar ? null : (
                               <input
                                 type="checkbox"
@@ -1130,13 +1137,13 @@ export function CodexAccountsOverviewPanel(
                               />
                             )}
                           </th>
-                          <th style={{ width: 260 }}>
+                          <th className="codex-col-account">
                             {t("common.shared.columns.email", "账号")}
                           </th>
-                          <th style={{ width: 140 }}>
+                          <th className="codex-col-plan">
                             {t("common.shared.columns.plan", "订阅")}
                           </th>
-                          <th style={{ width: 150 }}>
+                          <th className="codex-col-subscription">
                             {t("codex.subscription.column", "订阅信息")}
                           </th>
                           <th>{t("accounts.columns.quota", "配额状态")}</th>
@@ -1556,6 +1563,7 @@ export function CodexAccountsOverviewPanel(
 
           <ExportJsonModal
             isOpen={showExportModal}
+            batch={exportBatch}
             title={`${t("common.shared.export.title", "导出")} JSON`}
             jsonContent={formattedExportJsonContent}
             customContent={formattedExportModalCustomContent}
@@ -2278,6 +2286,16 @@ export function CodexAccountsOverviewPanel(
                           "给 {{account}} 填写密码、2FA、邮件地址、手机号和其他备注。",
                       })}
                     </p>
+                    {activeAccountNoteMode === "account" && (
+                      <label className="codex-account-note-field">
+                        <span>{t("codex.accountAlias.name")}</span>
+                        <input className="codex-account-note-input" type="text" maxLength={48}
+                          value={activeAccountNoteForm.alias}
+                          placeholder={t("codex.accountAlias.placeholder")}
+                          onChange={event => updateActiveAccountNoteForm({ alias: event.target.value })}
+                          disabled={activeAccountNoteSaving} />
+                      </label>
+                    )}
                     <div className="codex-account-note-field">
                       <span>{t("common.shared.columns.email", "邮箱")}</span>
                       {activeAccountNoteMode === "pendingOAuth" ? (
@@ -2926,6 +2944,13 @@ export function CodexAccountsOverviewPanel(
                         </button>
                       </div>
                     </label>
+                    {activeAccountNoteMode === "account" && (
+                      <CodexSwitchThresholds
+                        value={activeAccountNoteForm.switchThresholds}
+                        disabled={activeAccountNoteSaving}
+                        onChange={switchThresholds => updateActiveAccountNoteForm({ switchThresholds })}
+                      />
+                    )}
                     <label className="codex-account-note-field">
                       <span>
                         {t("codex.accountNote.otherNoteLabel", "其他备注")}
@@ -2989,6 +3014,7 @@ export function CodexAccountsOverviewPanel(
             pausedAccountIds={localAccessCollection?.pausedAccountIds}
             officialAccountBindings={localAccessCollection?.officialAccountBindings}
             accounts={localAccessHealthAccounts}
+            unconfirmedCount={localAccessAccountPoolHealthSummary.unconfirmed}
             unconfirmedAccountIds={localAccessUnconfirmedAccountIds}
             accountHealth={localAccessState?.accountHealth ?? []}
             accountPoolHealth={localAccessState?.accountPoolHealth ?? []}
@@ -3035,7 +3061,7 @@ export function CodexAccountsOverviewPanel(
               accountIds,
               backupAccountIds,
               preferredAccountIds,
-              sessionIdentityMappingEnabled, switchNoticeMode,
+              sessionIdentityMappingEnabled, switchNoticeMode, chatClientToolSearch,
               sessionAffinity,
               sessionAffinityTtlMs,
               imageGenerationAccountPolicies,
@@ -3044,7 +3070,7 @@ export function CodexAccountsOverviewPanel(
               handleSaveLocalAccessAccounts(accountIds, {
                 backupAccountIds,
                 preferredAccountIds,
-                sessionIdentityMappingEnabled, switchNoticeMode,
+                sessionIdentityMappingEnabled, switchNoticeMode, chatClientToolSearch,
                 sessionAffinity,
                 sessionAffinityTtlMs,
                 imageGenerationAccountPolicies,

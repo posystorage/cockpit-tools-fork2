@@ -26,6 +26,7 @@ import {
 } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { subscribeCodexLocalAccessStateUpdates } from "../utils/codexLocalAccessStateUpdates";
+import { subscribeVisibleInterval } from "../utils/mainWindowContentVisibility";
 import { confirm as confirmDialog } from "@tauri-apps/plugin-dialog";
 import { useTranslation } from "react-i18next";
 import { CodexIcon } from "../components/icons/CodexIcon";
@@ -726,6 +727,8 @@ export function useCodexApiServicePageController() {
     useRefreshSafeDraft(collection?.sessionAffinity ?? true);
   const [sessionAffinityTtlDraft, setSessionAffinityTtlDraft] =
     useRefreshSafeDraft(formatSeconds(collection?.sessionAffinityTtlMs ?? 60 * 60 * 1000));
+  const [chatClientToolSearchDraft, setChatClientToolSearchDraft] =
+    useRefreshSafeDraft(collection?.chatClientToolSearch ?? false);
   const [responsesWebsocketsEnabledDraft, setResponsesWebsocketsEnabledDraft] =
     useRefreshSafeDraft(collection?.responsesWebsocketsEnabled ?? false);
   const [switchNoticeModeDraft, setSwitchNoticeModeDraft] =
@@ -1429,14 +1432,13 @@ export function useCodexApiServicePageController() {
     ) {
       return undefined;
     }
-    const timer = window.setInterval(() => {
+    return subscribeVisibleInterval(() => {
       // A newer poll would discard the response from the read it overlaps.
       if (stateReadsInFlightRef.current > 0) return;
       void reloadState().catch((error) => {
         console.error("Failed to poll Codex API service status:", error);
       });
     }, 750);
-    return () => window.clearInterval(timer);
   }, [
     collection?.enabled,
     reloadState,
@@ -2022,6 +2024,7 @@ export function useCodexApiServicePageController() {
     sessionAffinityTtlMs?: number,
     sessionIdentityMappingEnabled?: boolean,
     switchNoticeMode?: import("../types/codexLocalAccess").SwitchNoticeMode,
+    chatClientToolSearch?: boolean,
   ) => {
     const next = await saveCodexApiServiceMembers(accountIds, accounts, collection, {
       backupAccountIds,
@@ -2030,7 +2033,7 @@ export function useCodexApiServicePageController() {
       sessionAffinityTtlMs,
       imageGenerationAccountPolicies,
       officialAccountBindings,
-      sessionIdentityMappingEnabled, switchNoticeMode,
+      sessionIdentityMappingEnabled, switchNoticeMode, chatClientToolSearch,
     }, t);
     setState(next);
     void fetchAccounts().catch((error) => {
@@ -2083,6 +2086,7 @@ export function useCodexApiServicePageController() {
     sessionAffinityTtlMs?: number,
     sessionIdentityMappingEnabled?: boolean,
     switchNoticeMode?: import("../types/codexLocalAccess").SwitchNoticeMode,
+    chatClientToolSearch?: boolean,
   ) => {
     setBusy(true);
     setError("");
@@ -2096,7 +2100,7 @@ export function useCodexApiServicePageController() {
         officialAccountBindings,
         sessionAffinity,
         sessionAffinityTtlMs,
-        sessionIdentityMappingEnabled, switchNoticeMode,
+        sessionIdentityMappingEnabled, switchNoticeMode, chatClientToolSearch,
       );
       if (!next.skippedAccounts?.length) {
         setNotice(t("codex.localAccess.saveSuccess", "API 服务集合已更新"));
@@ -3104,6 +3108,7 @@ export function useCodexApiServicePageController() {
               sessionIdentityMappingEnabled: sessionIdentityMappingEnabledDraft,
               sessionAffinity: sessionAffinityDraft,
               sessionAffinityTtlMs: sessionAffinityTtlSeconds * 1000,
+              chatClientToolSearch: chatClientToolSearchDraft,
               responsesWebsocketsEnabled: responsesWebsocketsEnabledDraft,
               switchNoticeMode: switchNoticeModeDraft,
               maxRetryCredentials,
@@ -3962,6 +3967,7 @@ export function useCodexApiServicePageController() {
     resetPricingDraft,
     resolveClientInstanceLabel,
     responsesWebsocketsEnabledDraft,
+    chatClientToolSearchDraft, setChatClientToolSearchDraft,
     routingOptions,
     routingSaving,
     routingStrategy,

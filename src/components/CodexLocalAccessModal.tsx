@@ -2,6 +2,7 @@ import { useRefreshSafeDraft } from "../hooks/useRefreshSafeDraft";
 import { useApiServiceKeyVisibility } from "./codex/CodexApiServiceFields";
 import { SwitchNoticeSelect } from "./codex/SwitchNoticeSelect";
 import { CodexSessionIdentityMappingControl } from "./codex/CodexSessionIdentityMappingControl";
+import { CodexChatToolSearchControl } from "./codex/CodexChatToolSearchControl";
 import { canChooseCodexServiceAuthorization } from '../utils/codexAccountServiceNavigation';
 import { chatGptPlanErrorKey } from "../services/chatgptPlanService";
 import { formatAcpCodexError } from "../services/acpCodexService";
@@ -146,6 +147,7 @@ import {
   normalizeCustomRoutingPriority,
   normalizeCustomRoutingWeight,
   resolveAccountUsagePriority,
+  formatAccountPoolHealthDetail,
   summarizeAccountPoolHealth,
   summarizeQuotaPoolsByPlan,
   type AccountUsagePriority,
@@ -210,6 +212,7 @@ interface CodexLocalAccessModalProps {
     backupAccountIds: string[];
     preferredAccountIds: string[];
     sessionIdentityMappingEnabled: boolean;
+    chatClientToolSearch: boolean;
     switchNoticeMode: import("../types/codexLocalAccess").SwitchNoticeMode;
     sessionAffinity: boolean;
     sessionAffinityTtlMs: number;
@@ -326,6 +329,7 @@ export function CodexLocalAccessModal({
   const [tagFilter, setTagFilter] = useState<string[]>([]);
   const [groupFilter, setGroupFilter] = useState<string[]>([]);
   const [switchNoticeMode, setSwitchNoticeMode] = useState<import("../types/codexLocalAccess").SwitchNoticeMode>("simple");
+  const [chatClientToolSearch, setChatClientToolSearch] = useState(false);
   const [sessionIdentityMappingEnabled, setSessionIdentityMappingEnabled] = useState(true);
   const [sessionAffinity, setSessionAffinity] = useState(true);
   const [sessionAffinityTtlSeconds, setSessionAffinityTtlSeconds] =
@@ -495,6 +499,7 @@ export function CodexLocalAccessModal({
     ],
   );
   const initialSwitchNoticeMode = collection?.switchNoticeMode ?? "simple";
+  const initialChatClientToolSearch = collection?.chatClientToolSearch ?? false;
   const initialSessionIdentityMappingEnabled = collection?.sessionIdentityMappingEnabled ?? true;
   const initialSessionAffinity = collection?.sessionAffinity ?? true;
   useEffect(() => {
@@ -562,6 +567,7 @@ export function CodexLocalAccessModal({
     if (shouldResetMembersDraft) {
       setSelected(new Set(normalizedInitialSelectedIds));
       setSwitchNoticeMode(initialSwitchNoticeMode);
+      setChatClientToolSearch(initialChatClientToolSearch);
       setSessionIdentityMappingEnabled(initialSessionIdentityMappingEnabled);
       setSessionAffinity(initialSessionAffinity);
       setSessionAffinityTtlSeconds(String(initialSessionAffinityTtlSeconds));
@@ -627,7 +633,7 @@ export function CodexLocalAccessModal({
     collection?.imageGenerationAccountPolicies,
     collection?.officialAccountBindings,
     customRoutingOpen,
-    initialSessionIdentityMappingEnabled, initialSwitchNoticeMode,
+    initialSessionIdentityMappingEnabled, initialSwitchNoticeMode, initialChatClientToolSearch,
     initialSessionAffinity,
     initialSessionAffinityTtlSeconds,
     isOpen,
@@ -992,6 +998,7 @@ export function CodexLocalAccessModal({
     () =>
       !areSetsEqual(selected, new Set(normalizedInitialSelectedIds)) ||
       switchNoticeMode !== initialSwitchNoticeMode ||
+      chatClientToolSearch !== initialChatClientToolSearch ||
       sessionIdentityMappingEnabled !== initialSessionIdentityMappingEnabled ||
       sessionAffinity !== initialSessionAffinity ||
       sessionAffinityTtlSeconds !== String(initialSessionAffinityTtlSeconds) ||
@@ -1002,13 +1009,13 @@ export function CodexLocalAccessModal({
     [
       currentBackupAccountIds,
       currentPreferredAccountIds,
-      initialSessionIdentityMappingEnabled, initialSwitchNoticeMode,
+      initialSessionIdentityMappingEnabled, initialSwitchNoticeMode, initialChatClientToolSearch,
       initialSessionAffinity,
       initialSessionAffinityTtlSeconds,
       initialBackupAccountIds,
       initialPreferredAccountIds,
       normalizedInitialSelectedIds,
-      sessionIdentityMappingEnabled, switchNoticeMode,
+      sessionIdentityMappingEnabled, switchNoticeMode, chatClientToolSearch,
       sessionAffinity,
       sessionAffinityTtlSeconds,
       selected,
@@ -1526,7 +1533,7 @@ export function CodexLocalAccessModal({
         accountIds: filtered,
         backupAccountIds,
         preferredAccountIds,
-        sessionIdentityMappingEnabled, switchNoticeMode,
+        sessionIdentityMappingEnabled, switchNoticeMode, chatClientToolSearch,
         sessionAffinity,
         sessionAffinityTtlMs: parsedSessionAffinityTtlSeconds * 1000,
         officialAccountBindings: {},
@@ -2443,17 +2450,7 @@ export function CodexLocalAccessModal({
                             ? " has-issue"
                             : ""
                         }`}
-                        title={t("codex.localAccess.accountPoolHealth.detail", {
-                          available: accountPoolHealthSummary.available,
-                          total: accountPoolHealthSummary.total,
-                          abnormal: accountPoolHealthSummary.abnormal,
-                          cooldown: accountPoolHealthSummary.cooldown,
-                          missing: accountPoolHealthSummary.missing,
-                          authError: accountPoolHealthSummary.authError,
-                          quotaLimited: accountPoolHealthSummary.quotaLimited,
-                          defaultValue:
-                            "可用 {{available}}/{{total}}，异常 {{abnormal}}，冷却 {{cooldown}}，缺失 {{missing}}，鉴权 {{authError}}，额度 {{quotaLimited}}",
-                        })}
+                        title={formatAccountPoolHealthDetail(t, accountPoolHealthSummary)}
                         onClick={() => setHealthModalOpen(true)}
                         aria-label={t(
                           "codex.localAccess.accountPoolHealth.openDetails",
@@ -2487,6 +2484,13 @@ export function CodexLocalAccessModal({
                                 },
                               )}
                         </span>
+                        {accountPoolHealthSummary.unconfirmed > 0 && (
+                          <span className="codex-local-access-quota-pool-value">
+                            {t("codex.localAccess.accountPoolHealth.unconfirmed", {
+                              count: accountPoolHealthSummary.unconfirmed,
+                            })}
+                          </span>
+                        )}
                         {(accountPoolHealthSummary.abnormal > 0 ||
                           accountPoolHealthSummary.cooldown > 0) && (
                           <span className="codex-local-access-quota-pool-value codex-local-access-health-issue">
@@ -3046,6 +3050,17 @@ export function CodexLocalAccessModal({
                     </div>
                     <SwitchNoticeSelect value={switchNoticeMode} disabled={membersInteractionDisabled}
                       onChange={mode => { setMembersDraftDirty(true); setSwitchNoticeMode(mode); }} />
+                    {collection?.gatewayMode === "native" && (
+                      <CodexChatToolSearchControl
+                        compact
+                        checked={chatClientToolSearch}
+                        disabled={membersInteractionDisabled}
+                        onChange={(enabled) => {
+                          setMembersDraftDirty(true);
+                          setChatClientToolSearch(enabled);
+                        }}
+                      />
+                    )}
                     <CodexSessionIdentityMappingControl
                       compact
                       checked={sessionIdentityMappingEnabled}
@@ -4045,6 +4060,7 @@ export function CodexLocalAccessModal({
         officialAccountBindings={collection?.officialAccountBindings}
         accounts={healthAccounts}
         unconfirmedAccountIds={unconfirmedAccountIds}
+        unconfirmedCount={accountPoolHealthSummary.unconfirmed}
         accountHealth={state?.accountHealth ?? []}
         accountPoolHealth={state?.accountPoolHealth ?? []}
         recoverySuppressedAccountIds={

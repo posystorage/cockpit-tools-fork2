@@ -1,3 +1,4 @@
+import { AccountGuide, EmptyGuide } from '../../components/account-guide/AccountGuide';
 import { AccountCard } from '../platform/AccountAppearance';
 import { ExternalAuthorizationAction } from '../authorization/ExternalAuthorizationAction';
 import { AccountOverviewToolbar } from '../AccountOverviewToolbar';
@@ -19,6 +20,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import {
+  Crosshair,
   Plus,
   RefreshCw,
   Download,
@@ -189,7 +191,7 @@ export interface CodebuddySuiteAccountsPlatformConfig<
   hasQuotaData: (account: TAccount, groups: QuotaCategoryGroup[]) => boolean;
   getQuotaUpdatedAtMs?: (account: TAccount) => number | null;
   usageUnavailableText?: string;
-  renderQuotaSummary?: (account: TAccount) => ReactNode;
+  renderQuotaSummary?: (account: TAccount, variant: "card" | "table") => ReactNode;
   renderQuotaAction?: (account: TAccount) => ReactNode;
   /** 积分到期时间（用于卡片时间区的「到期时间」选项）；不实现则该项不显示 */
   /** 卡片底部时间区旁的提示（如「包含即将到期的积分」） */
@@ -198,6 +200,7 @@ export interface CodebuddySuiteAccountsPlatformConfig<
   renderCardNotice?: (account: TAccount) => ReactNode;
   /** 卡片操作按钮组里的额外按钮（如单账号探测） */
   renderCardActionExtra?: (account: TAccount) => ReactNode;
+  onBatchProbe?: () => void;
   usagePrefix: string;
   quotaPrefix: string;
   tableUsageClassName: string;
@@ -224,6 +227,11 @@ interface CodebuddySuiteAccountsSharedViewProps<
   loading: boolean;
   page: UseProviderAccountsPageReturn;
   platformConfig: CodebuddySuiteAccountsPlatformConfig<TAccount>;
+  sorting?: {
+    accounts: TAccount[];
+    controls: ReactNode;
+    dragHandle?: (id: string, items: TAccount[]) => ReactNode;
+  };
   onRefreshAccounts: () => void;
   onLaunchAccount?: (account: TAccount) => void;
 }
@@ -236,6 +244,7 @@ export function CodebuddySuiteAccountsSharedView<
   page,
   platformConfig,
   onRefreshAccounts,
+  sorting,
   onLaunchAccount,
 }: CodebuddySuiteAccountsSharedViewProps<TAccount>) {
   const [filterTypes, setFilterTypes] = useAccountsOverviewFilterState<string[]>(page.filterPersistenceScope, FILTER_TYPES_FIELD, () =>
@@ -310,7 +319,7 @@ export function CodebuddySuiteAccountsSharedView<
     handleExport,
     handleExportByIds,
     getScopedSelectedCount,
-    showExportModal,
+    showExportModal, exportBatch,
     exportJsonContent,
     exportJsonHidden,
     toggleExportJsonHidden,
@@ -459,7 +468,7 @@ export function CodebuddySuiteAccountsSharedView<
   }, [accountSync, accounts.length, showSyncConfirm, syncing, t]);
 
   const isAbnormalAccount = useCallback(
-    (account: TAccount) => !platformConfig.getUsage(account).isNormal,
+    (account: TAccount) => platformConfig.isAuthExpired?.(account) || !platformConfig.getUsage(account).isNormal,
     [platformConfig],
   );
 
@@ -470,17 +479,24 @@ export function CodebuddySuiteAccountsSharedView<
     return match || 'workbuddy';
   }, [platformConfig.accountPlatformKey, platformConfig.pageClassName, platformConfig.quickSettingsType]);
 
+  const reauthTarget = platformConfig.reauthorizingAccount;
+  const quickReauth = platformKey === "workbuddy" && !!reauthTarget;
+  const reauthLabel = reauthTarget ? maskAccountText(platformConfig.getDisplayEmail(reauthTarget)) : "";
+
   const grouping = usePlatformAccountGroups(platformKey, () => toggleSelectAll(Array.from(selected)));
 
+  const orderedAccounts = sorting?.accounts ?? accounts;
+  const dragHandle = sorting?.dragHandle;
   const groupFilteredAccounts = useMemo(
-    () => grouping.filterAccountsByGroup(accounts),
-    [accounts, grouping.filterAccountsByGroup],
+    () => grouping.filterAccountsByGroup(orderedAccounts),
+    [orderedAccounts, grouping.filterAccountsByGroup],
   );
 
   const { getPlanBadge } = platformConfig;
   const resolvePlanBadge = useCallback((account: TAccount) => getPlanBadge(account, t), [getPlanBadge, t]);
   const suitePage = useCodebuddySuitePage({
     accounts: groupFilteredAccounts,
+    presorted: !!sorting,
     currentAccountId,
     searchQuery,
     filterTypes,
@@ -607,7 +623,7 @@ export function CodebuddySuiteAccountsSharedView<
         return platformConfig.renderQuotaSection(account, variant);
       }
 
-      const quotaSummary = platformConfig.renderQuotaSummary?.(account);
+      const quotaSummary = platformConfig.renderQuotaSummary?.(account, variant);
       const groups = quotaSummary != null ? [] : platformConfig.getQuotaGroups(
         account,
         t as (key: string, defaultValue?: string) => string,
@@ -615,8 +631,10 @@ export function CodebuddySuiteAccountsSharedView<
       const hasQuotaData = quotaSummary != null || platformConfig.hasQuotaData(account, groups);
       const authExpired = platformConfig.isAuthExpired?.(account);
       const refreshFailed = !authExpired && !!account.quota_query_last_error?.trim();
-      const reauthorizationReason =
-        platformConfig.getReauthorizationReason?.(account) || null;
+      const expiredWithAction = authExpired && !!platformConfig.onReauthorize;
+      const reauthorizationReason = expiredWithAction
+        ? t('common.shared.quota.authExpired')
+        : platformConfig.getReauthorizationReason?.(account);
       const shouldShowQuota = hasQuotaData;
       const statusText = refreshFailed
         ? t(
@@ -634,6 +652,13 @@ export function CodebuddySuiteAccountsSharedView<
       const updatedAtText = updatedAtMs != null
         ? formatQuotaDateTime(updatedAtMs)
         : "";
+      const cachedLabel = timeDisplayMode === "refresh" && updatedAtText
+        ? t("common.shared.quota.lastSuccessfulQuery", { time: updatedAtText })
+        : t("common.shared.quota.cachedData");
+      const inlineWarning = platformConfig.quickSettingsType === "workbuddy" && refreshFailed && hasQuotaData;
+      const warningLabel = timeDisplayMode === "refresh" && updatedAtText
+        ? `${cachedWarningText} · ${cachedLabel}`
+        : cachedWarningText;
       return (
         <>
           {reauthorizationReason && (
@@ -641,11 +666,16 @@ export function CodebuddySuiteAccountsSharedView<
               className={`quota-error-inline ${variant === "table" ? "table" : ""}`}
             >
               <CircleAlert size={14} />
-              <span title={reauthorizationReason}>{reauthorizationReason}</span>
+              <span title={reauthorizationReason}>
+                {reauthorizationReason}
+                {expiredWithAction && hasQuotaData && (
+                  <small className="suite-cached-quota" title={cachedLabel}>{cachedLabel}</small>
+                )}
+              </span>
               {platformConfig.onReauthorize && (
                 <button
                   type="button"
-                  className="btn btn-sm btn-outline quota-error-action"
+                  className={`btn btn-sm ${expiredWithAction ? "btn-primary" : "btn-outline"} quota-error-action`}
                   onClick={() => platformConfig.onReauthorize?.(account)}
                 >
                   <KeyRound size={12} />
@@ -654,7 +684,7 @@ export function CodebuddySuiteAccountsSharedView<
               )}
             </div>
           )}
-          <div className="quota-item">
+          {!expiredWithAction && <div className="quota-item">
             <div className="quota-header">
               <span className="quota-name">
                 {t(`${platformConfig.usagePrefix}.usage`, "用量状态")}
@@ -663,7 +693,10 @@ export function CodebuddySuiteAccountsSharedView<
                 ? <span>{platformConfig.usageUnavailableText}</span>
                 : renderUsageInfo(account)}
             </div>
-          </div>
+            {inlineWarning && (
+              <small className="workbuddy-cache-notice" role="status" title={warningLabel}>{warningLabel}</small>
+            )}
+          </div>}
           <div
             className={`quota-item ${platformConfig.usagePrefix}-quota-item`}
           >
@@ -680,7 +713,7 @@ export function CodebuddySuiteAccountsSharedView<
                 {platformConfig.renderQuotaAction?.(account)}
               </div>
             )}
-            {(authExpired || refreshFailed) && hasQuotaData && (
+            {!expiredWithAction && !inlineWarning && (authExpired || refreshFailed) && hasQuotaData && (
               <div className={`quota-cache-warning ${variant === "table" ? "table" : ""}`} role="status">
                 <CircleAlert size={14} />
                 <div className="quota-cache-warning-content">
@@ -733,9 +766,11 @@ export function CodebuddySuiteAccountsSharedView<
       return (
         <AccountCard
           key={groupKey ? `${groupKey}-${account.id}` : account.id}
+          data-reorder-id={dragHandle ? account.id : undefined}
           className={`ghcp-account-card ${isCurrent ? "current" : ""} ${isSelected ? "selected" : ""}`}
         >
           <div className="card-top">
+            {dragHandle?.(account.id, items)}
             <div className="card-select">
               <input
                 type="checkbox"
@@ -795,6 +830,7 @@ export function CodebuddySuiteAccountsSharedView<
             <div className="card-actions">
               <button
                 className="card-action-btn success"
+                data-guide-use={account.id}
                 onClick={() => onLaunchAccount ? onLaunchAccount(account) : handleInjectToVSCode?.(account.id)}
                 disabled={!!injecting}
                 title={onLaunchAccount ? t("instances.actions.start") : t("common.shared.switchAccount", "切换账号")}
@@ -871,6 +907,7 @@ export function CodebuddySuiteAccountsSharedView<
       const isCurrent = currentAccountId === account.id;
       return (
         <tr
+          data-reorder-id={dragHandle ? account.id : undefined}
           key={account.id}
           className={`${isCurrent ? "current-row" : ""} ${isSelected ? "selected-row" : ""}`}
         >
@@ -883,6 +920,7 @@ export function CodebuddySuiteAccountsSharedView<
           </td>
           <td>
             <div className="table-email-cell">
+              {dragHandle?.(account.id, items)}
               <span className="table-email" title={maskAccountText(displayEmail)}>
                 {maskAccountText(displayEmail)}
               </span>
@@ -934,6 +972,7 @@ export function CodebuddySuiteAccountsSharedView<
             <div className="action-buttons">
               <button
                 className="action-btn success"
+                data-guide-use={account.id}
                 onClick={() => onLaunchAccount ? onLaunchAccount(account) : handleInjectToVSCode?.(account.id)}
                 disabled={!!injecting}
                 title={onLaunchAccount ? t("instances.actions.start") : t("common.shared.switchAccount", "切换账号")}
@@ -1125,16 +1164,20 @@ export function CodebuddySuiteAccountsSharedView<
               groupByTag={groupByTag}
               onToggleGroupByTag={setGroupByTag}
             />
+            {sorting?.controls}
           </ResponsiveDisclosure>
         </div>
         <div className="toolbar-right">
-          <button
+          <button data-guide-add
             className="btn btn-primary icon-only"
             onClick={() => openAddModal(platformConfig.hideOauthTab ? "json" : "oauth")}
             title={t("common.shared.addAccount", "添加账号")}
           >
             <Plus size={14} />
           </button>
+          {page.guidePlatform && <AccountGuide platform={page.guidePlatform} ready={page.guideReady}
+            accounts={accounts} currentId={currentAccountId} items={filteredAccounts} pagination={pagination}
+            open={showAddModal} close={closeAddModal} busy={addStatus === 'loading'} />}
           <button
             className="btn btn-secondary icon-only"
             onClick={handleRefreshAll}
@@ -1147,6 +1190,18 @@ export function CodebuddySuiteAccountsSharedView<
             />
           </button>
           <ResponsiveDisclosure>
+            {platformConfig.onBatchProbe && (
+              <button
+                type="button"
+                className="btn btn-secondary icon-only"
+                title={t("workbuddy.modelProbe.title")}
+                aria-label={t("workbuddy.modelProbe.title")}
+                aria-haspopup="dialog"
+                onClick={platformConfig.onBatchProbe}
+              >
+                <Crosshair size={14} aria-hidden="true" />
+              </button>
+            )}
             {accountSync && (
               <button
                 className="btn btn-secondary icon-only"
@@ -1266,6 +1321,7 @@ export function CodebuddySuiteAccountsSharedView<
             >
               <Plus size={16} /> {t("common.shared.addAccount", "添加账号")}
             </button>
+            {page.guidePlatform && <EmptyGuide platform={page.guidePlatform} />}
           </div>
         </div>
       ) : filteredAccounts.length === 0 ? (
@@ -1311,14 +1367,14 @@ export function CodebuddySuiteAccountsSharedView<
                     onChange={() => toggleSelectAll(paginatedIds)}
                   />
                 </th>
-                <th style={{ width: 240 }}>
+                <th style={{ width: "var(--suite-account-width, 240px)" }}>
                   {t("common.shared.columns.email", "邮箱")}
                 </th>
-                <th style={{ width: 120 }}>
+                <th style={{ width: "var(--suite-plan-width, 120px)" }}>
                   {t("common.shared.columns.plan", "套餐")}
                 </th>
                 <th>{t("instances.labels.quota", "配额")}</th>
-                <th style={{ width: 140 }}>{t("accounts.lastSwitchTime", "最后切换")}</th>
+                <th style={{ width: "var(--suite-time-width, 140px)" }}>{t("accounts.lastSwitchTime", "最后切换")}</th>
                 <th className="sticky-action-header table-action-header">
                   {t("common.shared.columns.actions", "操作")}
                 </th>
@@ -1357,14 +1413,14 @@ export function CodebuddySuiteAccountsSharedView<
                     onChange={() => toggleSelectAll(paginatedIds)}
                   />
                 </th>
-                <th style={{ width: 240 }}>
+                <th style={{ width: "var(--suite-account-width, 240px)" }}>
                   {t("common.shared.columns.email", "邮箱")}
                 </th>
-                <th style={{ width: 120 }}>
+                <th style={{ width: "var(--suite-plan-width, 120px)" }}>
                   {t("common.shared.columns.plan", "套餐")}
                 </th>
                 <th>{t("instances.labels.quota", "配额")}</th>
-                <th style={{ width: 140 }}>{t("accounts.lastSwitchTime", "最后切换")}</th>
+                <th style={{ width: "var(--suite-time-width, 140px)" }}>{t("accounts.lastSwitchTime", "最后切换")}</th>
                 <th className="sticky-action-header table-action-header">
                   {t("common.shared.columns.actions", "操作")}
                 </th>
@@ -1428,6 +1484,7 @@ export function CodebuddySuiteAccountsSharedView<
               </div>
               {!platformConfig.reauthorizingAccount && (
                 <div
+                  data-guide-methods
                   className={`modal-tabs${
                     platformConfig.showPasteJsonTab
                       ? " modal-tabs-four"
@@ -1513,17 +1570,16 @@ export function CodebuddySuiteAccountsSharedView<
                 {addTab === "oauth" && addStatus !== "success" && (
                   <div className="add-section oauth-section">
                     {platformConfig.oauthProviderControl}
-                    {platformConfig.reauthorizingAccount && (
+                    {reauthTarget && (
                       <div className="oauth-reauthorization-target">
                         <KeyRound size={14} />
-                        <span>{t("common.reauthorize", "重新授权")}</span>
-                        <strong>
-                          {maskAccountText(
-                            platformConfig.getDisplayEmail(
-                              platformConfig.reauthorizingAccount,
-                            ),
-                          )}
-                        </strong>
+                        <span>{t("common.reauthorize")}</span>
+                        <strong title={reauthLabel}>{reauthLabel}</strong>
+                        {quickReauth && (
+                          <span className={`tier-badge account-picker-plan ${resolvePlanBadge(reauthTarget).className}`}>
+                            {resolvePlanBadge(reauthTarget).label}
+                          </span>
+                        )}
                       </div>
                     )}
                     {showDevtoolsOauth && (
@@ -1541,11 +1597,13 @@ export function CodebuddySuiteAccountsSharedView<
                         </button>
                       </div>
                     )}
-                    <p className="section-desc">
-                      {isDevtoolsOauth
-                        ? t("common.shared.oauth.devtoolsDesc")
-                        : t(platformConfig.oauthDescKey, platformConfig.oauthDescDefault)}
-                    </p>
+                    {!quickReauth && (
+                      <p className="section-desc">
+                        {isDevtoolsOauth
+                          ? t("common.shared.oauth.devtoolsDesc")
+                          : t(platformConfig.oauthDescKey, platformConfig.oauthDescDefault)}
+                      </p>
+                    )}
                     {oauthPrepareError ? (
                       <div className="add-status error">
                         <CircleAlert size={16} />
@@ -2130,6 +2188,7 @@ export function CodebuddySuiteAccountsSharedView<
 
       <ExportJsonModal
         isOpen={showExportModal}
+        batch={exportBatch}
         title={`${t("common.shared.export.title", "导出")} JSON`}
         jsonContent={exportJsonContent}
         hidden={exportJsonHidden}

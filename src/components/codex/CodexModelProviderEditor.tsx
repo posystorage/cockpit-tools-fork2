@@ -244,15 +244,17 @@ export function CodexModelProviderEditor(props: Props) {
                 <label>
                   {t("codex.modelProviders.fields.baseUrl", "Base URL")}
                 </label>
-                <input
-                  className="form-input"
-                  type="text"
-                  value={form.baseUrl}
-                  onChange={(event) =>
-                    mutateForm({ baseUrl: event.target.value })
-                  }
-                  disabled={saving}
-                />
+                <div className="ak-route-field">
+                  <input
+                    className="form-input"
+                    type="text"
+                    value={form.baseUrl}
+                    onChange={(event) =>
+                      mutateForm({ baseUrl: event.target.value })
+                    }
+                    disabled={saving}
+                  />
+                </div>
               </div>
               {!officialDeepSeek && <div className="form-group">
                 <label className="codex-provider-label-with-help">
@@ -374,6 +376,23 @@ export function CodexModelProviderEditor(props: Props) {
                       <span className="provider-vision-switch-track" />
                     </span>
                   </label>
+                </div>
+              )}
+              {effectiveWireApi === "responses" && selectedPresetId !== DEEPSEEK_API_PROVIDER_ID &&
+                selectedPresetId !== "openai_official" && (
+                <div className="form-group">
+                  <label>{t("codex.modelProviders.responsesTools.title")}</label>
+                  <div className="api-provider-chip-list" role="group" aria-label={t("codex.modelProviders.responsesTools.title")}>
+                    {(["auto", "search", "code_mode_only"] as const).map(mode => (
+                      <button key={mode} type="button" disabled={saving}
+                        className={`api-provider-chip ${form.responsesTools === mode ? "active" : ""}`}
+                        aria-pressed={form.responsesTools === mode}
+                        onClick={() => mutateForm({ responsesTools: mode })}>
+                        {t(`codex.modelProviders.responsesTools.${mode}`)}
+                      </button>
+                    ))}
+                  </div>
+                  <p className="api-provider-hint">{t("codex.modelProviders.responsesTools.hint")}</p>
                 </div>
               )}
               {effectiveWireApi === "anthropic" && <CodexAnthropicProviderFields

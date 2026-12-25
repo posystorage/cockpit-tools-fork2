@@ -1,8 +1,8 @@
 # 模型指纹测试
 
-入口按钮统一为“指纹测智”：账号概览页位于“鹈鹕测智”按钮紧邻左侧；模型供应商页位于“一键测试”按钮紧邻左侧。两处均使用原有批量操作区，不在顶部工具栏重复放置入口。
+账号概览与模型供应商页的“指纹测智 (ModelTrace)”共用独立测试面板。账号概览在窄窗口下将入口收进“更多”。上游账号测智里的 Dubias 使用另一套参考数据和评分方法。
 
-- 请求模型：gpt-5.6-sol/terra/luna、gpt-6-astra/sol/luna、gpt-6.1-sol、gpt-6.2-sol/astra、gpt-6.3-astra。GPT-6.3 Astra 可发起采样，当前 V6 库没有它的独立参考指纹。
+- 请求模型：gpt-5.6-sol/terra/luna、gpt-6-astra/sol/luna、gpt-6.1-sol、gpt-6.2-sol/astra、gpt-6.3-astra。
 - 首次默认勾选 gpt-6.2-sol、gpt-6.2-astra；之后记忆模型选择，包括全部取消。
 - 首次不勾选账号；开始测试后记忆本次实际使用的账号／API Key。
 - OAuth 账号、独立 API Key 账号、模型供应商中的各个 API Key 均可选择；相同上游、Key、协议和鉴权方式去重。
@@ -20,8 +20,8 @@ API 上游按保存的 Responses、Chat Completions 或 Anthropic 协议和显�
 供应商已删除 Key 的排除记录也适用于关联的 API 账号，避免删除后从指纹列表重新出现。
 
 算法与参考库来自 ModelTrace，固定来源版本和 MIT 许可见 src/vendor/modeltrace/README.md。
-当前固定提交为 `09a0ae5009d943aa6cb5dd3c914b83b7e70826ac`。V6 参考库包含 22 个候选，
-新增 GPT-6.1 Sol、GPT-6.1 Terra、GPT-6.2 Sol 和 GPT-6.2 Astra。
+当前固定提交为 `9dfc8ae9e6a162b5a7f27e088bf7db7e2ecca6ab`。V6 参考库包含 23 个候选，
+GPT-6.2 Astra 和 GPT-6.3 Astra 有各自的参考指纹，概率接近时可拒绝归因。
 请求选项沿用上表，`gpt-5.5` 仅保留在历史参考库。
 参考库和分析代码随应用打包，分析在本地进行，不上传凭据或回答到 ModelTrace。
 结果显示归因结果和未知来源概率。未达到归因条件时显示“拒绝归因”，详情仍可查看拒判原因和候选排名。

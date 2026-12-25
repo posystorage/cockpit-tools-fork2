@@ -74,6 +74,7 @@ pub(super) struct RequestTracker {
     peer_ip: Option<std::net::IpAddr>,
     pub overload: super::overload::Budget,
     pub network_recovery: super::network_recovery::Budget,
+    pub(super) large_upload: Option<Box<super::large_upload::Upload>>,
     pub(super) stream_bootstrap_retries: u8,
     pub(super) stream_metadata_retry: bool,
     pub(super) stream_recovery: Option<Box<super::stream_recovery::Candidate>>,
@@ -230,6 +231,7 @@ impl RequestTracker {
             capture_payloads: false,
             overload: Default::default(),
             network_recovery: Default::default(),
+            large_upload: None,
             stream_bootstrap_retries: 0,
             stream_metadata_retry: false,
             stream_recovery: None,
@@ -1585,6 +1587,22 @@ impl RequestTracker {
 
     pub(super) async fn fail(&mut self, error: &ServiceError) {
         let dispatched = self.dispatch_open;
+        // Retain the last real attempt for account attribution. A subsequent
+        // local decision can still change the error sent to the client.
+        if !dispatched && self.dispatch_count > 0 && error.code != "client_cancelled" {
+            if let Some(attempt) = self.diagnostics.as_mut().and_then(|ctx| ctx.attempts.last_mut())
+                .filter(|a| a.status.is_some() && (a.status != Some(error.status)
+                    || a.error_category.as_deref() != Some(error.code)))
+            {
+                attempt.client_outcome = Some(super::diagnostics::ClientOutcome {
+                    status: error.status,
+                    code: error.code.to_owned(),
+                    local_rejection: error.upstream_not_sent || error.local_rejected_account_id.is_some()
+                        || error.owner_quota.is_some()
+                        || matches!(error.code, "usage_limit_reached" | "account_cooling" | "no_available_account"),
+                });
+            }
+        }
         self.attempt_error(error);
         if error.code == super::network_recovery::CODE {
             // Keep each attempt's original transport error, but expose the

@@ -58,6 +58,8 @@ function harness(routing = false, overlay = "global-progress-overlay") {
   const savedInstance = { id: "synthetic", saved: true };
   const c: Record<string, any> = {
     isCodexLaunchCancelled,
+    remoteLabel: undefined, launchBlockedReason: undefined,
+    mixedCatalog: undefined, setMixedCatalog: () => {},
     platformLaunch: null, isPlatform: false, quickConfigDirty: !routing,
     configSession: { current: 1 }, configWritePending: { current: false },
     contextReloadRequest: { current: 0 }, contextReloadPending: { current: false },

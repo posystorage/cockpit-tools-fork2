@@ -60,7 +60,7 @@ function controller() {
     'accountModelRuleSelected', 'accountModelRuleBulkText', 'pricingModalOpen', 'pricingDrafts', 'pricingError',
     'pricingRepriceProgress', 'timeoutsModalOpen', 'timeoutDrafts', 'timeoutsError', 'receiveTimeoutError', 'selectedTimeoutPresetId',
     'timeoutPresetNameDraft', 'sessionIdentityMappingEnabledDraft', 'sessionAffinityDraft', 'sessionAffinityTtlDraft',
-    'responsesWebsocketsEnabledDraft', 'switchNoticeModeDraft', 'maxRetryCredentialsDraft', 'maxRetryIntervalDraft', 'disableCoolingDraft',
+    'responsesWebsocketsEnabledDraft', 'chatClientToolSearchDraft', 'switchNoticeModeDraft', 'maxRetryCredentialsDraft', 'maxRetryIntervalDraft', 'disableCoolingDraft',
     'immediateSseResponseDraft', 'maxConcurrentImageRequestsDraft', 'maxAccountConcurrencyDraft', 'accountConcurrencyWaitDraft',
     'filteredStatsResult', 'filteredStatsWindow', 'statsRangeError', 'requestLogError', 'requestLogRefreshNonce',
     'statsDetailsRefreshing', 'statsRequestSeqRef',
@@ -141,6 +141,11 @@ function controller() {
   const context: any = {
     ...h.hooks, ...h.exports, useCodexTimeoutSettingsNavigation: navigation.exports.useCodexTimeoutSettingsNavigation,
     codexLocalAccessService: service, mountedRef: { current: true },
+    subscribeVisibleInterval(callback: () => void) {
+      const id = ++timerId;
+      intervals.set(id, callback);
+      return () => intervals.delete(id);
+    },
     memberAccounts: [{ id: 'account' }], pricingRepriceActive: false,
     isCodexAgentIdentityAccount, isCodexApiKeyAccount, isCodexPendingOAuthAccount, isCodexWebSessionAccount,
     parseContextWindowDrafts, fetchAccounts: async () => {},

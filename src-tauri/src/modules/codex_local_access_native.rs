@@ -82,7 +82,10 @@ async fn ensure_native_gateway_locked(
         idle_timeout,
         ..Default::default()
     };
-    let host = Arc::new(NativeHostBridge::default());
+    let host = Arc::new(NativeHostBridge {
+        shared_loopback_listener: bind_host == CODEX_LOCAL_ACCESS_LOCALHOST_BIND_HOST,
+        ..Default::default()
+    });
     native_contract::Host::set_cooling_disabled(host.as_ref(), collection.disable_cooling);
     native_contract::Host::set_session_affinity_enabled(host.as_ref(), collection.session_affinity);
     let handle = native_api::start(addr, host.clone(), path, options).await?;
@@ -199,6 +202,7 @@ fn native_validate_chatgpt_plan_mode(
 
 #[derive(Default)]
 struct NativeHostBridge {
+    shared_loopback_listener: bool,
     collection_override: Option<CodexLocalAccessCollection>,
     profile_dir: Option<PathBuf>,
     account_overrides: HashMap<String, CodexAccount>,
@@ -212,6 +216,7 @@ struct NativeHostBridge {
     gates: Mutex<HashMap<String, Arc<Semaphore>>>,
     account_waiters: AtomicU64,
     cooldowns: Mutex<HashMap<NativeCooldownKey, NativeCooldown>>,
+    audio_hints: Mutex<NativeAudioHints>,
     cooling_disabled: AtomicBool,
     clients: Mutex<NativeHttpClientCache>,
     tls_roots: Arc<TokioMutex<Option<(Instant, Arc<rustls::RootCertStore>)>>>,
@@ -422,10 +427,24 @@ impl NativeHostBridge {
     async fn collection(
         &self,
     ) -> Result<CodexLocalAccessCollection, native_contract::ServiceError> {
-        let collection = match &self.collection_override {
-            Some(collection) => collection.clone(),
-            None => native_collection().await?,
-        };
+        match &self.collection_override {
+            Some(collection) => Ok(collection.clone()),
+            None => native_collection().await,
+        }
+    }
+
+    async fn collection_for_caller(
+        &self,
+        caller: &native_contract::Caller,
+    ) -> Result<CodexLocalAccessCollection, native_contract::ServiceError> {
+        let mut collection = self.collection().await?;
+        if self.shared_loopback_listener && is_antigravity_api_key_id(&caller.id) {
+            if let Some(key) = antigravity_api_gateway_key(&collection).await {
+                if key.id == caller.id {
+                    collection.api_keys.push(key);
+                }
+            }
+        }
         Ok(collection)
     }
 }
@@ -611,6 +630,10 @@ fn native_model_for_key(
     key: Option<&CodexLocalAccessApiKey>,
     model: &str,
 ) -> Result<String, native_contract::ServiceError> {
+    let antigravity_only = key.is_some_and(|key| is_antigravity_api_key_id(&key.id));
+    if antigravity_only && !is_antigravity_api_model(model) {
+        return Err(native_error(403, "model_not_allowed", "Use a listed Antigravity model"));
+    }
     if model.is_empty() {
         return Ok(String::new());
     }
@@ -664,6 +687,9 @@ fn native_model_for_key(
             legacy_deepseek_model_id(base_model, gateway.upstream_models.iter().map(String::as_str))
         })
         .unwrap_or(base_model);
+    if antigravity_only && canonical != model {
+        return Err(native_error(403, "model_not_allowed", "Use a listed Antigravity model, not an alias"));
+    }
     if native_excluded(&collection.excluded_models, canonical)
         || key.is_some_and(|key| native_excluded(&key.excluded_models, canonical))
     {
@@ -771,6 +797,22 @@ fn native_quota(account: &CodexAccount) -> i32 {
 
 include!("codex_local_access_native_scheduler.rs");
 
+fn native_thread_choice_removed(
+    collection: &CodexLocalAccessCollection,
+    caller: &native_contract::Caller,
+    account: &str,
+) -> Result<bool, native_contract::ServiceError> {
+    let key = native_caller_key(collection, caller)?;
+    if caller.id == NATIVE_INTERNAL_CALLER || key.is_some_and(|k|
+        k.provider_gateway.is_some() || k.workbuddy_delegate.is_some() || k.model_routing.is_some()
+    ) {
+        return Ok(false);
+    }
+    let members = key.filter(|k| !api_key_inherits_account_pool(k))
+        .map_or(&collection.account_ids, |k| &k.account_ids);
+    Ok(!members.iter().any(|id| id == account))
+}
+
 impl native_contract::Host for NativeHostBridge {
     fn activity_selected<'a>(
         &'a self,
@@ -857,6 +899,23 @@ impl native_contract::Host for NativeHostBridge {
             }
         })
     }
+    fn thread_choice_removed<'a>(
+        &'a self, caller: &'a native_contract::Caller, account: &'a str,
+    ) -> futures_util::future::BoxFuture<'a, Result<bool, native_contract::ServiceError>> {
+        Box::pin(async move {
+            if self.profile_dir.is_some() {
+                return Ok(false);
+            }
+            if let Some(collection) = &self.collection_override {
+                return native_thread_choice_removed(collection, caller, account);
+            }
+            let runtime = gateway_runtime().lock().await;
+            let collection = runtime.collection.as_ref()
+                .ok_or_else(|| native_error(503, "service_unavailable", "API service is not configured"))?;
+            native_thread_choice_removed(collection, caller, account)
+        })
+    }
+
     fn switch_notice<'a>(&'a self, caller: &'a native_contract::Caller, from: &'a str, to: &'a str,
         model: &'a str, reason: String) -> futures_util::future::BoxFuture<'a, Option<String>> {
         Box::pin(async move {
@@ -1042,10 +1101,22 @@ impl native_contract::Host for NativeHostBridge {
                         id: NATIVE_PRIMARY_CALLER.into(),
                         label: "Default".into(),
                     })
-                })
-                .ok_or_else(|| native_error(401, "invalid_api_key", "Invalid API key"))?;
-            restore_key_budget(self, &caller).await?;
-            let collection = self.collection().await?;
+                });
+            let caller = if let Some(caller) = caller {
+                caller
+            } else if self.shared_loopback_listener {
+                antigravity_api_gateway_key(&collection)
+                    .await
+                    .filter(|key| native_key_matches(&key.key, bearer))
+                    .map(|key| native_contract::Caller { id: key.id, label: key.label })
+                    .ok_or_else(|| native_error(401, "invalid_api_key", "Invalid API key"))?
+            } else {
+                return Err(native_error(401, "invalid_api_key", "Invalid API key"));
+            };
+            if !is_antigravity_api_key_id(&caller.id) {
+                restore_key_budget(self, &caller).await?;
+            }
+            let collection = self.collection_for_caller(&caller).await?;
             native_caller_key(&collection, &caller)?;
             Ok(caller)
         })
@@ -1054,8 +1125,9 @@ impl native_contract::Host for NativeHostBridge {
     fn authorize_management<'a>(&'a self, bearer: &'a str) -> futures_util::future::BoxFuture<'a, Result<native_contract::Caller, native_contract::ServiceError>> {
         Box::pin(async move {
             let collection = self.collection().await?;
-            let key = collection.api_keys.iter().find(|key| native_key_matches(&key.key, bearer))
-                .ok_or_else(|| native_error(401, "invalid_api_key", "Invalid API key"))?;
+            let key = collection.api_keys.iter().find(|key| {
+                !is_antigravity_api_key_id(&key.id) && native_key_matches(&key.key, bearer)
+            }).ok_or_else(|| native_error(401, "invalid_api_key", "Invalid API key"))?;
             let caller = native_contract::Caller { id: key.id.clone(), label: key.label.clone() };
             restore_key_budget(self, &caller).await?;
             Ok(caller)
@@ -1065,7 +1137,7 @@ impl native_contract::Host for NativeHostBridge {
     fn caller_permit<'a>(&'a self, caller: &'a native_contract::Caller) -> futures_util::future::BoxFuture<'a, Result<Option<Arc<dyn Send + Sync>>, native_contract::ServiceError>> {
         Box::pin(async move {
             usage_log_admission()?;
-            let collection = self.collection().await?;
+            let collection = self.collection_for_caller(caller).await?;
             let key = native_caller_key(&collection, caller)?;
             let key_permit=key.map(acquire_key_concurrency).transpose()?;
             Ok(Some(usage_caller_permit(key_permit)?))
@@ -1320,6 +1392,21 @@ impl native_contract::Host for NativeHostBridge {
         })
     }
 
+    fn route_audio_candidate<'a>(
+        &'a self, caller: &'a native_contract::Caller, request: native_contract::RouteRequest,
+    ) -> futures_util::future::BoxFuture<'a, Result<(native_contract::Route, Option<native_contract::RouteCommit<'a>>), native_contract::ServiceError>> {
+        Box::pin(async move {
+            let (route, commit) = native_select_candidate(self, caller, request, false).await?;
+            Ok((route, Some(commit)))
+        })
+    }
+
+    fn note_astra_audio_rejection(&self, caller: &native_contract::Caller, route: &native_contract::Route) {
+        if let Ok(mut hints) = self.audio_hints.lock() {
+            hints.note(&caller.id, &route.account_id, Instant::now());
+        }
+    }
+
     fn capability_fallback_decision<'a>(
         &'a self,
         caller: &'a native_contract::Caller,
@@ -1352,7 +1439,7 @@ impl native_contract::Host for NativeHostBridge {
         excluded_members: &'a [String],
     ) -> futures_util::future::BoxFuture<'a, Result<Option<native_contract::WorkbuddyDelegateSelection>, native_contract::ServiceError>> {
         Box::pin(async move {
-            let collection = self.collection().await?;
+            let collection = self.collection_for_caller(caller).await?;
             let key = native_caller_key(&collection, caller)?;
             if let Some(key) = key {
                 if let Some(config) = &key.workbuddy_delegate {
@@ -1365,9 +1452,19 @@ impl native_contract::Host for NativeHostBridge {
                     return Ok(Some(selection));
                 }
             }
+            let antigravity_only = key.is_some_and(|key| is_antigravity_api_key_id(&key.id));
+            if antigravity_only {
+                native_model_for_key(&collection, key, public_model)?;
+            }
             let mut selected = native_acp_pool_selection(self, caller, &collection, key, public_model, member, member_required, effort, excluded_members).await.transpose()?;
+            if antigravity_only && selected.is_none() {
+                return Err(native_error(403, "model_not_allowed", "No eligible Antigravity route"));
+            }
             if let Some(route) = &mut selected {
-                route.image_generation = !collection.image_generation_account_ids.is_empty()
+                if antigravity_only && route.antigravity_source.is_none() {
+                    return Err(native_error(403, "model_not_allowed", "No eligible Antigravity route"));
+                }
+                route.image_generation = !antigravity_only && !collection.image_generation_account_ids.is_empty()
                     && collection.image_generation_mode == CodexLocalAccessImageGenerationMode::Enabled;
             }
             Ok(selected)
@@ -1429,7 +1526,7 @@ impl native_contract::Host for NativeHostBridge {
         caller: &'a native_contract::Caller,
     ) -> futures_util::future::BoxFuture<'a, Result<Value, native_contract::ServiceError>> {
         Box::pin(async move {
-            let collection = self.collection().await?;
+            let collection = self.collection_for_caller(caller).await?;
             let key = native_caller_key(&collection, caller)?;
             if let Some((key, config)) = key.and_then(|key| key.workbuddy_delegate.as_ref().map(|config| (key, config))) {
                 if key.acp_desktop_catalog.is_some() {
@@ -1439,6 +1536,12 @@ impl native_contract::Host for NativeHostBridge {
                 }
                 workbuddy_delegate_validate_key_scope(&collection, key, config, &config.public_model)?;
                 return Ok(workbuddy_delegate_catalog(config));
+            }
+            if key.is_some_and(|key| is_antigravity_api_key_id(&key.id)) {
+                acp_windows::warm().await;
+                let mut catalog = json!({ "object": "list", "data": [], "models": [] });
+                append_acp_pool_catalog(&mut catalog, &collection, key);
+                return Ok(catalog);
             }
             native_model_catalog_snapshot(self, caller, &collection, key)
                 .await
@@ -1452,7 +1555,7 @@ impl native_contract::Host for NativeHostBridge {
         model: &'a str,
     ) -> futures_util::future::BoxFuture<'a, Result<String, native_contract::ServiceError>> {
         Box::pin(async move {
-            let collection = self.collection().await?;
+            let collection = self.collection_for_caller(caller).await?;
             let key = native_caller_key(&collection, caller)?;
             native_token_count_model(&collection, key, self.profile_dir.is_some(), model)
         })
@@ -1773,6 +1876,12 @@ impl native_contract::Host for NativeHostBridge {
                 usage["acp"].is_object() || ["input_tokens", "output_tokens", "prompt_tokens", "completion_tokens", "total_tokens"].iter()
                     .any(|field| usage.get(*field).is_some_and(|value| !value.is_null()))
             }).map(native_usage_capture);
+            // A delegated prompt may span several HTTP/WS requests. The last
+            // request's diagnostics measure only the final handoff.
+            let output_generation_ms = crate::modules::codex_request_summary::paired_generation_ms(
+                Some(&report.account_id), diagnostics.and_then(|d| d.output_generation_ms),
+                usage.as_ref().and_then(|u| u.token_breakdown.as_ref()?.acp.as_ref()?.generation_ms),
+            );
             let connection_source = match report.peer_ip {
                 Some(peer) => Some(classify_native_request_peer(peer).await),
                 None => None,
@@ -1806,7 +1915,7 @@ impl native_contract::Host for NativeHostBridge {
                     request_id: diagnostics.map(|d| d.request_id.as_str()),
                     client_instance_id: diagnostics.and_then(|d| d.client_instance_id.as_deref()),
                     first_response_ms: diagnostics.and_then(|d| d.first_response_ms),
-                    output_generation_ms: diagnostics.and_then(|d| d.output_generation_ms),
+                    output_generation_ms,
                     input_text_characters: report.input_text_characters,
                     service_tier: effective_billing_service_tier(
                         report.requested_service_tier.as_deref(),

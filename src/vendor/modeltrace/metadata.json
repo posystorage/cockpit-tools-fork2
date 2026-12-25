@@ -1,9 +1,9 @@
 {
-  "sourceCommit": "09a0ae5009d943aa6cb5dd3c914b83b7e70826ac",
-  "builtAt": "2026-11-25T10:14:26.665189+00:00",
-  "modelCount": 22,
-  "sourceBankSha256": "77e3a4b469ffdd8de4a546cc790cf71b72caf6e3de777ccb82e2ce9d39b697f7",
-  "packagedBankSha256": "28cd79f387e5bacd8f1916532715f4c11400a28ed7b05d5508029a52ffab7086",
-  "scorerSha256": "41d2db86d6a9cf6b1e8a4b6e57bf334279babcd2cecfd9c4800fe3e7a8bf72f8",
+  "sourceCommit": "9dfc8ae9e6a162b5a7f27e088bf7db7e2ecca6ab",
+  "builtAt": "2026-12-23T06:52:19.315977+00:00",
+  "modelCount": 23,
+  "sourceBankSha256": "8d5484b9e67df606d9bf00e59525be43c03386760176a13c42d92d37f723334a",
+  "packagedBankSha256": "361563c5f5ee550f78cf20a40c186898cd1d0467e3efd4634c429d0673fb21ce",
+  "scorerSha256": "9157015eff889a6dbd8c3a926947610a007609918cc34bbd3d6aa2dc5baa59bf",
   "challengeSha256": "5d24f43c68f0f206d10b1bbdadd8b4903e600ba121bbc15f93f35cd0663425a2"
 }

@@ -1,4 +1,5 @@
 import { AccountCard } from '../components/platform/AccountAppearance';
+import { CodexOverviewAccountName } from '../components/codex/CodexOverviewAccountName';
 import { getCodexOverviewPlanBadge } from "../presentation/platformPlanBadge";
 import { CodexAcpPoolQuota } from "../components/codex/CodexAcpPoolQuota";
 import { ResponsiveDisclosure } from '../components/ResponsiveDisclosure';
@@ -9,7 +10,7 @@ import { resolveNewApiQuotaSnapshot } from "../services/modelProviderUsageServic
 import { ModelProviderUsagePanel } from "../components/model-provider/ModelProviderUsagePanel";
 import { resolveCodexAccountDailyUsage } from "./codexApiKeyUsagePanel";
 import { codexDailyUsageMetrics } from "../components/codex/CodexDailyUsagePanel";
-import { isCodexOfficialApiAccount } from "../types/codex";
+import { getCodexSkydiveUsage, isCodexOfficialApiAccount } from "../types/codex";
 import { OpenAIOfficialUsagePanel } from '../components/codex/OpenAIOfficialUsagePanel';
 import { CodexRemoteServiceDetails } from '../components/codex/CodexRemoteServiceDetails';
 import { currentOpenAIUsageState, isOpenAIOfficialUsageAccount, resolveAccountUsageBaseUrl } from '../utils/openaiOfficialUsage';
@@ -22,15 +23,25 @@ import { Activity, RefreshCw, Upload, Trash2, X, Power, Database, Copy, Check, P
 import { AccountLastUsed } from '../components/AccountLastUsed';
 import { isCodexApiKeyAccount, isCodexAgentIdentityAccount, isCodexChatCompletionsApiKeyAccount, isCodexNewApiAccount } from "../types/codex";
 import { isVerboseCodexQuotaErrorMessage, summarizeCodexQuotaErrorMessage } from "../utils/codexQuotaError";
-import { getCodexAccountRefreshFeedback, type CodexAccountRefreshMessage } from "../utils/codexQuotaRefreshFeedback";
+import {
+  captureCodexAccountRefreshBaseline,
+  getCodexAccountRefreshFeedback,
+  pruneStaleCodexRefreshStates,
+  type CodexAccountRefreshMessage,
+  type CodexAccountRefreshState,
+} from "../utils/codexQuotaRefreshFeedback";
+import { useCodexAccountStore } from "../stores/useCodexAccountStore";
 import { CodexQuotaMiniRows } from "../components/codex/CodexQuotaMiniRows";
 import { CodexAccountProxyButton } from "../components/codex/CodexAccountProxyButton";
+import { formatAccountPoolHealthDetail } from "../components/codex/codexLocalAccessModalModel";
 import { CodexServiceEmptyMembers } from "../components/codex/CodexServiceEmptyMembers";
 import { chatGptPlanSourceMemberIds } from "../utils/chatgptPlanOverview";
 import { apiServiceProxyAccount } from "../services/codexProxyTargetService";
 import { CodexSpeedControl } from "../components/codex/CodexSpeedControl";
 import { CodexAccountProxyCard } from "../components/codex/CodexAccountProxyCard";
 import { canUseCodexAccountProxy } from "../utils/codexAccountProxy";
+import { useRemotePlatformContext } from "../hooks/useRemotePlatformContext";
+import { RemoteEnvironmentUsageBadges } from "../components/remote-environment/RemoteEnvironmentUsageBadges";
 import { CodexTeamQuotaHistory } from "../components/codex/CodexTeamQuotaHistory";
 import { isCodexAccountReauthRequired, isCodexApiUsableReauthNotice, isCodexRefreshTokenNoticeOnly, isCodexRefreshTokenReusedAccount, isCodexServerRevokedReauth } from "../utils/codexSwitchAuthFailure";
 import { CODEX_LAUNCH_PREVIEW_API_SERVICE_CARD_KEY } from "../utils/codexLaunchPreviewInstancePreference";
@@ -339,12 +350,16 @@ export function useCodexAccountsRenderers(context: Pick<ReturnType<typeof useCod
     toggleAccountApiKeyVisible,
     visibleApiKeyAccountIds,
   } = context;
+  const localCodexCurrentAccountId = useCodexAccountStore((s) => s.currentAccount?.id ?? null);
+  const remoteCodexCtx = useRemotePlatformContext("codex", localCodexCurrentAccountId);
   usePlatformAccountData(accounts);
   const [accountRefreshStates, setAccountRefreshStates] = useState(
-    () => new Map<string, "pending" | CodexAccountRefreshMessage>(),
+    () => new Map<string, CodexAccountRefreshState>(),
   );
   const accountRefreshInFlight = useRef(new Set<string>());
   const accountRefreshTimers = useRef(new Map<string, number>());
+  const apiKeyUsageMapRef = useRef(apiKeyUsageMap);
+  apiKeyUsageMapRef.current = apiKeyUsageMap;
   useEffect(() => {
     const timers = accountRefreshTimers.current;
     const inFlight = accountRefreshInFlight.current;
@@ -354,6 +369,22 @@ export function useCodexAccountsRenderers(context: Pick<ReturnType<typeof useCod
       inFlight.clear();
     };
   }, []);
+
+  useEffect(() => {
+    setAccountRefreshStates((previous) => {
+      const next = pruneStaleCodexRefreshStates(previous, accounts, apiKeyUsageMap);
+      if (next === previous) return previous;
+      const timers = accountRefreshTimers.current;
+      for (const accountId of previous.keys()) {
+        if (!next.has(accountId)) {
+          const timer = timers.get(accountId);
+          if (timer !== undefined) window.clearTimeout(timer);
+          timers.delete(accountId);
+        }
+      }
+      return next;
+    });
+  }, [accounts, apiKeyUsageMap]);
 
   const handleOverviewAccountRefresh = async (
     account: (typeof accounts)[number],
@@ -373,17 +404,29 @@ export function useCodexAccountsRenderers(context: Pick<ReturnType<typeof useCod
       return { ok: true };
     }, t);
     if (!accountRefreshInFlight.current.delete(accountId)) return;
+    const latestAccount =
+      useCodexAccountStore.getState().accounts.find((item) => item.id === accountId) ?? account;
+    const feedback: CodexAccountRefreshMessage | null =
+      message?.tone === "error"
+        ? {
+            ...message,
+            baseline: captureCodexAccountRefreshBaseline(
+              latestAccount,
+              apiKeyUsageMapRef.current[accountId],
+            ),
+          }
+        : message;
     setAccountRefreshStates((previous) => {
       const next = new Map(previous);
-      if (message) next.set(accountId, message);
+      if (feedback) next.set(accountId, feedback);
       else next.delete(accountId);
       return next;
     });
-    if (message?.tone === "success") {
+    if (feedback?.tone === "success") {
       timers.set(accountId, window.setTimeout(() => {
         timers.delete(accountId);
         setAccountRefreshStates((previous) => {
-          if (previous.get(accountId) !== message) return previous;
+          if (previous.get(accountId) !== feedback) return previous;
           const next = new Map(previous);
           next.delete(accountId);
           return next;
@@ -498,11 +541,10 @@ export function useCodexAccountsRenderers(context: Pick<ReturnType<typeof useCod
                   onChange={() => handleToggleOverviewAccount(account.id)}
                 />
               </div>
-              <span
-                className="codex-compact-email"
-                title={maskAccountText(presentation.displayName)}
-              >
-                {maskAccountText(presentation.displayName)}
+              <CodexOverviewAccountName className="codex-compact-email"
+                account={account} displayName={presentation.displayName} mask={maskAccountText} />
+              <span className={`tier-badge ${presentation.planClass || "unknown"}`}>
+                {presentation.planLabel}
               </span>
               {!isApiKeyAccount &&
                 !refreshTokenReusedState &&
@@ -530,7 +572,7 @@ export function useCodexAccountsRenderers(context: Pick<ReturnType<typeof useCod
                   </span>
                 )))
               ) : !isChatCompletionsApiKey && (
-                <>{account.plan_type !== 'self_serve_business_usage_based' && <CodexQuotaMiniRows items={compactOfficialQuotaItems} t={t} />}<CodexTeamQuotaHistory account={account} /></>
+                <><CodexQuotaMiniRows items={account.plan_type === 'self_serve_business_usage_based' ? [] : compactOfficialQuotaItems} account={account} t={t} /><CodexTeamQuotaHistory account={account} /></>
               )}
               {showCompactExpiry && (
                 <span className="codex-compact-expiry-wrap">
@@ -592,7 +634,7 @@ export function useCodexAccountsRenderers(context: Pick<ReturnType<typeof useCod
               )}
               <button
                 className={`codex-compact-switch-btn ${!isCurrent ? "success" : ""}`}
-                onClick={() => handleSwitch(account.id)}
+                data-guide-use={account.id} onClick={() => handleSwitch(account.id)}
                 disabled={!!switching || Boolean(switchOrLaunchBlockedReason)}
                 title={switchOrLaunchBlockedReason || t("codex.switch", "切换")}
               >
@@ -792,13 +834,11 @@ export function useCodexAccountsRenderers(context: Pick<ReturnType<typeof useCod
                   autoFocus
                 />
               ) : (
-                <span
+                <CodexOverviewAccountName
                   className={`account-email ${isApiKeyAccount ? "editable" : ""}`}
-                  title={maskAccountText(presentation.displayName)}
+                  account={account} displayName={presentation.displayName} mask={maskAccountText}
                   onDoubleClick={() => handleAccountNameDoubleClick(account)}
-                >
-                  {maskAccountText(presentation.displayName)}
-                </span>
+                />
               )}
               {isCurrent && (
                 <span className="current-tag">{t("codex.current", "当前")}</span>
@@ -822,6 +862,12 @@ export function useCodexAccountsRenderers(context: Pick<ReturnType<typeof useCod
                 {displayPlanLabel}
               </span>
             </div>
+            <RemoteEnvironmentUsageBadges
+              badges={remoteCodexCtx.getUsageBadges(account.id)}
+              isRemoteMode={remoteCodexCtx.isRemote}
+              isBound={remoteCodexCtx.isAccountBoundToActiveEnv(account.id)}
+              onToggleBind={() => void remoteCodexCtx.toggleAccountBinding(account.id)}
+            />
             {(meta.accountContextText ||
               isInLocalAccess ||
               canAddToLocalAccess ||
@@ -974,9 +1020,9 @@ export function useCodexAccountsRenderers(context: Pick<ReturnType<typeof useCod
                         onReauthorize: () =>
                           openCodexAddModal("tempLogin", account),
                       })}
-                    {account.plan_type !== 'self_serve_business_usage_based' && <CodexQuotaMiniRows items={quotaItems} t={t} />}
+                    <CodexQuotaMiniRows items={account.plan_type === 'self_serve_business_usage_based' ? [] : quotaItems} account={account} t={t} />
                     <CodexTeamQuotaHistory account={account} />
-                    {quotaItems.length === 0 && (
+                    {quotaItems.length === 0 && !getCodexSkydiveUsage(account) && (
                       <div className="quota-empty">
                         {t("common.shared.quota.noData", "暂无配额数据")}
                       </div>
@@ -1104,7 +1150,7 @@ export function useCodexAccountsRenderers(context: Pick<ReturnType<typeof useCod
                   )}
                   <button
                     className={`card-action-btn ${!isCurrent ? "success" : ""}`}
-                    onClick={() => handleSwitch(account.id)}
+                    data-guide-use={account.id} onClick={() => handleSwitch(account.id)}
                     disabled={!!switching || Boolean(switchOrLaunchBlockedReason)}
                     title={
                       switchOrLaunchBlockedReason || t("codex.switch", "切换")
@@ -1627,18 +1673,7 @@ export function useCodexAccountsRenderers(context: Pick<ReturnType<typeof useCod
                   className={`codex-local-access-health-summary${
                     localAccessAccountPoolHealthHasIssue ? " has-issue" : ""
                   }`}
-                  title={t("codex.localAccess.accountPoolHealth.detail", {
-                    available: localAccessAccountPoolHealthSummary.available,
-                    total: localAccessAccountPoolHealthSummary.total,
-                    abnormal: localAccessAccountPoolHealthSummary.abnormal,
-                    cooldown: localAccessAccountPoolHealthSummary.cooldown,
-                    missing: localAccessAccountPoolHealthSummary.missing,
-                    authError: localAccessAccountPoolHealthSummary.authError,
-                    quotaLimited:
-                      localAccessAccountPoolHealthSummary.quotaLimited,
-                    defaultValue:
-                      "可用 {{available}}/{{total}}，异常 {{abnormal}}，冷却 {{cooldown}}，缺失 {{missing}}，鉴权 {{authError}}，额度 {{quotaLimited}}",
-                  })}
+                  title={formatAccountPoolHealthDetail(t, localAccessAccountPoolHealthSummary)}
                   onClick={() => setShowLocalAccessHealthModal(true)}
                   aria-label={t(
                     "codex.localAccess.accountPoolHealth.openDetails",
@@ -1664,6 +1699,13 @@ export function useCodexAccountsRenderers(context: Pick<ReturnType<typeof useCod
                           defaultValue: "可用 {{available}}/{{total}}",
                         })}
                   </span>
+                  {localAccessAccountPoolHealthSummary.unconfirmed > 0 && (
+                    <span className="codex-local-access-health-summary-value codex-local-access-health-pending">
+                      {t("codex.localAccess.accountPoolHealth.unconfirmed", {
+                        count: localAccessAccountPoolHealthSummary.unconfirmed,
+                      })}
+                    </span>
+                  )}
                   {(localAccessAccountPoolHealthSummary.abnormal > 0 ||
                     localAccessAccountPoolHealthSummary.cooldown > 0) && (
                     <span className="codex-local-access-health-summary-value">
@@ -2253,13 +2295,11 @@ export function useCodexAccountsRenderers(context: Pick<ReturnType<typeof useCod
                       autoFocus
                     />
                   ) : (
-                    <span
+                    <CodexOverviewAccountName
                       className={`account-email-text ${isApiKeyAccount ? "editable" : ""}`}
-                      title={maskAccountText(presentation.displayName)}
+                      account={account} displayName={presentation.displayName} mask={maskAccountText}
                       onDoubleClick={() => handleAccountNameDoubleClick(account)}
-                    >
-                      {maskAccountText(presentation.displayName)}
-                    </span>
+                    />
                   )}
                   {isCurrent && (
                     <span className="mini-tag current">
@@ -2452,9 +2492,9 @@ export function useCodexAccountsRenderers(context: Pick<ReturnType<typeof useCod
               ) : (
                 <>
                   <div className="quota-grid">
-                    {account.plan_type !== 'self_serve_business_usage_based' && <CodexQuotaMiniRows items={quotaItems} t={t} />}
+                    <CodexQuotaMiniRows items={account.plan_type === 'self_serve_business_usage_based' ? [] : quotaItems} account={account} t={t} />
                     <CodexTeamQuotaHistory account={account} />
-                    {quotaItems.length === 0 && (
+                    {quotaItems.length === 0 && !getCodexSkydiveUsage(account) && (
                       <span style={{ color: "var(--text-muted)", fontSize: 13 }}>
                         {t("common.shared.quota.noData", "暂无配额数据")}
                       </span>
@@ -2524,7 +2564,7 @@ export function useCodexAccountsRenderers(context: Pick<ReturnType<typeof useCod
                 </button>
                 <button
                   className={`action-btn ${!isCurrent ? "success" : ""}`}
-                  onClick={() => handleSwitch(account.id)}
+                  data-guide-use={account.id} onClick={() => handleSwitch(account.id)}
                   disabled={!!switching || Boolean(switchOrLaunchBlockedReason)}
                   title={switchOrLaunchBlockedReason || t("codex.switch", "切换")}
                 >

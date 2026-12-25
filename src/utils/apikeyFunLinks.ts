@@ -31,3 +31,7 @@ export function resolveApiKeyFunWireApi(
 ): 'responses' | 'chat_completions' | 'anthropic' | null {
   return isApiKeyFunProviderBaseUrl(baseUrl) ? 'responses' : wireApi ?? null;
 }
+
+export function relayRoute(_value?: string | null): 'global' | 'mainland' | undefined {
+  return undefined;
+}

@@ -182,10 +182,171 @@
   const binding = root => typeof root.usageState?.__binding?.binding === 'string' ? root.usageState.__binding.binding : null;
   const retryDelays = [2000, 5000, 10000];
 
+  // The home composer has no server thread yet. Keep its selection in this
+  // renderer until the desktop manager supplies the actual conversation ID.
+  function clearDraft(root) {
+    root.draftChoice?.detach();
+    delete root.draftChoice;
+    if (root.dialogState?.accountChoice && !root.dialogState.threadId) {
+      root.dialogState.accountChoice = {revision:0,selected:null};
+    }
+  }
+  function bindFirstTurn(root, draft, threadId) {
+    return new Promise((resolve, reject) => {
+      const failed = () => reject(new Error(label('choiceFailed')));
+      if (binding(root) !== draft.binding || root.firstTurnChoice || !threadId) return failed();
+      const query = { requestToken:'first-' + crypto.randomUUID(), threadId, binding:draft.binding,
+        scope:'chat', period:'week', cursor:null, view:'accounts',
+        choice:{driver:draft.selected.driver, page:0, target:'draft:' + draft.selected.reference, revision:0} };
+      const finish = response => {
+        if (root.firstTurnChoice?.query !== query) return;
+        clearTimeout(timer);
+        delete root.firstTurnChoice;
+        if (!response?.available || response.threadId !== threadId || response.binding !== draft.binding
+          || !response.accountChoice?.selected) return failed();
+        if (root.dialogState?.threadId === threadId && binding(root) === draft.binding) {
+          root.dialogState.accountChoice = response.accountChoice;
+        }
+        resolve();
+      };
+      const timer = setTimeout(finish, 5000);
+      root.firstTurnChoice = {query, accept:finish};
+      try { window.__cockpitUsageRequest?.(JSON.stringify(query)); } catch { /* host polling */ }
+    });
+  }
+
+  // The desktop RPC stub resolves method names through its prototype. Intercept
+  // only the foreground composer start, leaving prewarming and turn retries alone.
+  function armDraft(root, selected, proto) {
+    clearDraft(root);
+    if (!selected) return;
+    const draft = {selected, binding:binding(root), detach() {
+      if (Object.getOwnPropertyDescriptor(proto,'startConversation')?.value === start) delete proto.startConversation;
+    }};
+    function start(params, options, ...rest) {
+      draft.detach();
+      const original = this.startConversation;
+      if (!Object.hasOwn(params || {},'useUserMessageAdmission') || params.sideConversation || !options
+        || binding(root) !== draft.binding) {
+        if (binding(root) === draft.binding) install();
+        else clearDraft(root);
+        return original(params, options, ...rest);
+      }
+      clearDraft(root);
+      let timer;
+      const host = Promise.race([
+        Promise.resolve(this.getHostId()).catch(() => null),
+        new Promise(resolve => { timer = setTimeout(() => resolve(null), 3000); }),
+      ]).finally(() => clearTimeout(timer));
+      return original(params, {...options, beforeFirstTurn:async context => {
+        await options.beforeFirstTurn?.(context);
+        const id = await host;
+        if (!id) throw Error(label('choiceFailed'));
+        if (id === 'local') await bindFirstTurn(root, draft, context.conversationId);
+      }}, ...rest);
+    }
+    function install() {
+      Object.defineProperty(proto,'startConversation',{configurable:true,value:start});
+    }
+    install();
+    root.draftChoice = draft;
+  }
+
+  function isManagerProto(proto) {
+    return Boolean(
+      proto && typeof proto === 'object'
+      && typeof proto.onRpcBroken === 'function'
+      && typeof proto.dup === 'function'
+      && !Object.hasOwn(proto, 'startConversation')
+      && !('startConversation' in proto)
+    );
+  }
+  function collectProtosFromModule(mod, found) {
+    const exports = mod?.exports;
+    if (!exports || typeof exports !== 'object') return;
+    let keys;
+    try { keys = Object.keys(exports); } catch { return; }
+    for (const key of keys) {
+      let val;
+      try { val = exports[key]; } catch { continue; }
+      if (typeof val === 'function' && isManagerProto(val.prototype)) {
+        found.add(val.prototype);
+      }
+    }
+  }
+  function hasExportedFunction(mod) {
+    const exports = mod?.exports;
+    if (!exports || typeof exports !== 'object') return false;
+    let keys;
+    try { keys = Object.keys(exports); } catch { return false; }
+    return keys.some(key => {
+      try { return typeof exports[key] === 'function'; } catch { return false; }
+    });
+  }
+  function findDraftPrototypeInRuntime(runtime) {
+    if (!runtime?.c || typeof runtime.c !== 'object') return null;
+    if (runtime.c.ZG9f) {
+      const targeted = new Set();
+      collectProtosFromModule(runtime.c.ZG9f, targeted);
+      if (targeted.size === 1 && (!runtime.c.Dgwo || hasExportedFunction(runtime.c.Dgwo))) {
+        return [...targeted][0];
+      }
+    }
+    const found = new Set();
+    for (const mod of Object.values(runtime.c)) {
+      collectProtosFromModule(mod, found);
+      if (found.size > 1) return null;
+    }
+    return found.size === 1 ? [...found][0] : null;
+  }
+  async function draftPrototype() {
+    const scripts = [...(document.scripts || [])].map(script => script.src)
+      .filter(url => /^app:\/\/-\/assets\/[\w.-]+\.js$/.test(url))
+      .sort((a, b) => Number(b.includes('/348410.')) - Number(a.includes('/348410.')));
+    if (!scripts.length) throw Error(label('choiceFailed'));
+    const load = typeof globalThis.__cockpitDraftImport === 'function'
+      ? globalThis.__cockpitDraftImport
+      : url => import(url);
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let remaining = scripts.length;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        reject(Error(label('choiceFailed')));
+      }, 3000);
+      const finish = (ok, value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (ok) resolve(value);
+        else reject(Error(label('choiceFailed')));
+      };
+      for (const url of scripts) {
+        Promise.resolve().then(() => load(url)).then(entry => {
+          if (settled) return;
+          const proto = findDraftPrototypeInRuntime(entry?.__webpack_require__);
+          if (proto) finish(true, proto);
+        }).catch(() => { /* ignore failing chunk */ }).finally(() => {
+          remaining -= 1;
+          if (remaining === 0) finish(false);
+        });
+      }
+    });
+  }
+  function draftSelection(root, s, value) {
+    if (!s.threadId && value && root.draftChoice?.binding === s.binding) {
+      return {...value,selected:root.draftChoice.selected};
+    }
+    return value;
+  }
+
   function state(root) {
-    if (!root.dialogState || root.dialogState.threadId !== (root.threadId || null) || root.dialogState.binding !== binding(root)) {
+    const onlyQuota = quotaOnly(root);
+    if (!root.dialogState || root.dialogState.threadId !== (root.threadId || null)
+        || root.dialogState.binding !== binding(root) || Boolean(root.dialogState.onlyQuota) !== onlyQuota) {
       if (root.dialogState) cancel(root);
-      root.dialogState = {threadId:root.threadId || null, binding:binding(root), tab:'overview', scope:'chat', period:'week', rows:[], nextCursor:null,
+      root.dialogState = {onlyQuota, threadId:root.threadId || null, binding:binding(root), tab:'overview', scope:'chat', period:'week', rows:[], nextCursor:null,
         summary:null, session:null, pending:null, handled:null, loaded:false, available:null, unavailableReason:null, remoteLogs:null,
         error:false, requestedAt:0, paged:false, retryCount:0, retryAt:null, hostAvailable:root.hostAvailable !== false,
         scopeCaches:Object.create(null), summaryCaches:Object.create(null)};
@@ -207,7 +368,7 @@
     s.unavailableReason = null;
     // The persistent CDP binding is optional. A disconnected binding leaves the
     // same token available to the bounded host poller, rather than losing it.
-    if (typeof window.__cockpitUsageRequest === 'function') {
+    if (!root.firstTurnChoice && typeof window.__cockpitUsageRequest === 'function') {
       try { window.__cockpitUsageRequest(JSON.stringify(s.pending)); } catch { /* Poll fallback. */ }
     }
   }
@@ -242,7 +403,7 @@
           : reason === 'choice_unavailable' ? 'choiceUnavailable' : 'choiceFailed';
         return;
       }
-      s.accountChoice = response.accountChoice;
+      s.accountChoice = draftSelection(root,s,response.accountChoice);
       if (q.choice.target) {
         s.picker = null;
         s.returnToChoice = true;
@@ -274,14 +435,25 @@
       s.loaded = true;
     }
     if (q.view === 'overview') {
-      s.accountChoice = response.accountChoice || null;
+      s.accountChoice = draftSelection(root,s,response.accountChoice || null);
       if (response.choiceReadFailed) s.choiceError = 'dataFailed';
       s.summary = response.summary || null;
       s.summaryCaches[s.period] = s.summary;
     }
     if (q.view === 'overview') s.session = response.session?.threadId === s.threadId && s.threadId ? response.session : null;
   }
+  function quotaOnly(root) {
+    const remote = root.usageState?.__remoteService;
+    return remote?.product === 'cockpit-statusline' && !(remote.keyViewsVersion >= 1);
+  }
   function query(root) {
+    if (quotaOnly(root)) return null;
+    if (root.firstTurnChoice) {
+      const {query,accept} = root.firstTurnChoice;
+      const reply = root.usageState?.__dialog?.[query.requestToken];
+      if (!reply || reply.loading) return query;
+      accept(reply);
+    }
     if (!root.quotaDetailsOpen) return null;
     const s = state(root);
     accept(root);
@@ -311,7 +483,7 @@
   }
   function loading(s) { return Boolean(s.pending && s.handled !== s.pending.requestToken); }
   function cancel(root) {
-    if (typeof window.__cockpitUsageRequest === 'function') {
+    if (!root.firstTurnChoice && typeof window.__cockpitUsageRequest === 'function') {
       try { window.__cockpitUsageRequest('null'); } catch { /* Disconnected host. */ }
     }
     if (root.dialogState) {
@@ -327,6 +499,7 @@
   }
   function reset(root) { cancel(root); delete root.dialogState; }
   function refresh(root) {
+    if (quotaOnly(root)) return;
     const s = state(root);
     s.picker = null;
     s.paged = false;
@@ -389,6 +562,28 @@
     return updatedText ? '<span class="' + className + '" title="' + esc(updatedTitle || updatedText) + '">' + esc(updatedText) + '</span>' : '';
   }
   function quotaContent(root, input) {
+    const error = !root.refreshing && root.usageState?.__quotaReadError;
+    const notice = error ? '<div role="alert" data-cockpit-quota-error>' + esc(label(error)) + '</div>' : '';
+    return notice + quotaResources(root, input, Boolean(error));
+  }
+  function relayFields(remote, formatMoney) {
+    const q = remote.quotaDisplay;
+    const rows = [];
+    if (Number.isFinite(q.balanceUsd)) {
+      rows.push({key:'relay-balance',label:balanceLabel,value:formatMoney(q.balanceUsd,'USD')});
+    }
+    for (const [key,name,percent,time] of [
+      ['five-hour',fiveHourLabel,q.fiveHourRemainingPercent,q.fiveHourResetsAt],
+      ['weekly',weeklyLabel,q.weeklyRemainingPercent,q.weeklyResetsAt],
+    ]) {
+      if (!finite(percent)) continue;
+      const reset = finite(time) && time > 0 && time <= 8640000000000000
+        ? new Date(time).toLocaleString(undefined,{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}) : '';
+      rows.push({key,label:name,percent,value:percentage(percent),reset});
+    }
+    return rows;
+  }
+  function quotaResources(root, input, readFailed) {
     const {badgeKind:kind,formatMoney,shortProductLabel,locale} = input;
     if (input.direct) {
       const {account, plan, windows, balances, resetLabel, emptyText} = input.direct;
@@ -401,6 +596,18 @@
       return accountRow + (quotaTable || balanceTable ? quotaTable + balanceTable : '<p class="empty-state">' + esc(emptyText || quotaEmptyLabel) + '</p>');
     }
     const remote = root.usageState?.__remoteService;
+    if (remote?.product === 'cockpit-statusline') {
+      const name = esc(remote.serviceName), plan = esc(remote.quotaDisplay.planName);
+      const rows = relayFields(remote, formatMoney);
+      return '<div class="direct-account"><span title="' + name + '">' + name + '</span>'
+        + (plan ? '<span title="' + esc(planLabel) + ' · ' + plan + '">' + plan + '</span>' : '') + '</div>'
+        + '<table class="resource-table direct-windows"><tbody>' + rows.map(row => {
+          const reset = row.reset ? label('nextReset') + ' · ' + row.reset : '';
+          return '<tr><td title="' + esc(row.label) + '">' + esc(row.label) + '</td><td title="' + esc(row.value) + '">'
+            + (finite(row.percent) ? quotaPercentage(row.percent) : esc(row.value))
+            + '</td><td title="' + esc(reset) + '">' + esc(row.reset) + '</td></tr>';
+        }).join('') + '</tbody></table>';
+    }
     if (remote?.product === 'cockpit-tools') {
       const budget = remote.budget;
       const remaining = budget?.remainingMicrousd;
@@ -428,7 +635,7 @@
       .map(plan => String(plan.plan).toUpperCase() === 'API_KEY' ? {...plan,count:apiCount} : plan);
     if (apiCount > 0 && !gptPlans.some(plan => String(plan.plan).toUpperCase() === 'API_KEY')) gptPlans.push({plan:'API_KEY',count:apiCount});
     const table = gptPlans.length ? '<table class="plan-table"><thead><tr>' + [planLabel,accountPoolLabel,fiveHourLabel,weeklyLabel].map(value => '<th scope="col">' + esc(value) + '</th>').join('') + '</tr></thead><tbody>'
-      + gptPlans.map(plan => '<tr><td>' + badge(plan.plan) + (plan.official ? '<span class="cell-muted">' + esc(officialLabel) + '</span>' : '') + '</td><td>' + number(plan.count,locale) + '</td><td>' + quotaPercentage(plan.fiveHourRemainingPercent) + '</td><td>' + quotaPercentage(plan.weeklyRemainingPercent) + '</td></tr>').join('') + '</tbody></table>' : '<p class="empty-state">' + esc(quotaEmptyLabel) + '</p>';
+      + gptPlans.map(plan => '<tr><td>' + badge(plan.plan) + (plan.official ? '<span class="cell-muted">' + esc(officialLabel) + '</span>' : '') + '</td><td>' + number(plan.count,locale) + '</td><td>' + quotaPercentage(plan.fiveHourRemainingPercent) + '</td><td>' + quotaPercentage(plan.weeklyRemainingPercent) + '</td></tr>').join('') + '</tbody></table>' : readFailed ? '' : '<p class="empty-state">' + esc(quotaEmptyLabel) + '</p>';
     const providers = typeof providerQuotas === 'undefined' ? [] : providerQuotas;
     const s = state(root);
     const expanded = driver => s.openPools[driver] ?? (driver === kind || (driver === 'codex' && !kind)
@@ -467,8 +674,11 @@
   const choiceDriver = kind => ['antigravity','workbuddy'].includes(kind) ? kind : 'codex';
   function openPicker(root, page = 0) {
     const s = state(root);
-    if (!s.accountChoice || !s.binding || !s.threadId || saving(s) || root.hostAvailable === false) return;
+    if (!s.accountChoice || !s.binding || saving(s) || root.hostAvailable === false) return;
     const driver = choiceDriver(s.poolKind);
+    if (!s.threadId && !root.draftPrototype) {
+      root.draftPrototype = draftPrototype().catch(() => null);
+    }
     s.picker = {driver, page, items:[]};
     issue(root,null,false,'accounts',{driver,page});
   }
@@ -490,7 +700,7 @@
     const identity = recent ? '<div class="choice-recent"><span title="' + esc(label('recentAccountHint')) + '">'
       + esc(label('recentAccount')) + '</span>' + identityLabel({name:recent,plan:s.session?.plan,
         driver:s.session?.accountPlatform?.toLowerCase()}) + '</div>' : '';
-    if (!input.allowChoice || !s.accountChoice || !s.binding || !s.threadId || s.available !== true) {
+    if (!input.allowChoice || !s.accountChoice || !s.binding || s.available !== true) {
       return identity ? '<div class="session-accounts">' + identity + '</div>' : '';
     }
     const selected = s.accountChoice.selected;
@@ -498,9 +708,9 @@
     const inactive = selected?.unavailable || selected?.paused
       || (selected?.driver && selected.driver !== choiceDriver(input.badgeKind));
     return '<div class="session-accounts">' + identity
-      + '<div class="choice-next"><span>' + esc(label('choiceNext')) + '</span>'
+      + '<div class="choice-next"><span>' + esc(label(s.threadId ? 'choiceNext' : 'account')) + '</span>'
       + '<button class="choice-trigger" type="button" data-cockpit-dialog-action="choose" aria-haspopup="dialog" aria-expanded="'
-      + Boolean(s.picker) + '" aria-label="' + esc(label('choiceNext') + ' · ' + (selected?.name || label(selected ? 'choiceUnknown' : 'choiceAuto')))
+      + Boolean(s.picker) + '" aria-label="' + esc(label(s.threadId ? 'choiceNext' : 'account') + ' · ' + (selected?.name || label(selected ? 'choiceUnknown' : 'choiceAuto')))
       + '"' + (saving(s) || root.hostAvailable === false ? ' disabled' : '') + '>'
       + value + '<i class="pool-chevron" aria-hidden="true"></i></button></div></div>'
       + (inactive ? '<p class="choice-inactive">' + esc(label('choiceUnavailable')) + '</p>' : '');
@@ -542,7 +752,7 @@
     };
     const pageButton = (key,index,blocked) => '<button class="choice-page" type="button" data-cockpit-dialog-action="account-page" data-value="'
       + index + '"' + (blocked || disabled ? ' disabled' : '') + '>' + esc(label(key)) + '</button>';
-    return '<div class="choice-popover" role="dialog" aria-label="' + esc(label('choiceNext')) + '">'
+    return '<div class="choice-popover" role="dialog" aria-label="' + esc(label(s.threadId ? 'choiceNext' : 'account')) + '">'
       + '<div class="choice-top"><span>' + esc(label('choiceHint')) + '</span><button class="close" type="button" data-cockpit-dialog-action="account-close" aria-label="' + esc(closeLabel) + '">×</button></div>'
       + '<div class="choice-list" aria-busy="' + pending + '">' + option(null) + picker.items.map(option).join('')
       + (!pending && !s.choiceError && !picker.items.length ? '<p class="empty-state">' + esc(label('choiceEmpty')) + '</p>' : '') + '</div>'
@@ -574,7 +784,7 @@
     const statsHint = summary?.incomplete ? label('excludedHistory').replace(/\{\{\s*count\s*\}\}/g, String(summary.excludedUnknownRequests || 0)) : '';
     const successRate = summary && summary.requests > 0 && finite(summary.successRequests) ? percentage(summary.successRequests / summary.requests * 100) : missingLabel;
     const cost = usd(summary?.estimatedCostUsd);
-    const dateOptions = root.usageState?.__remoteService?.product === 'cockpit-tools' ? {timeZone:'UTC'} : undefined;
+    const dateOptions = root.usageState?.__remoteService ? {timeZone:'UTC'} : undefined;
     const range = summary && finite(summary.sinceMs) && finite(summary.untilMs) ? new Date(summary.sinceMs).toLocaleDateString(locale,dateOptions) + ' — ' + new Date(Math.max(summary.sinceMs,summary.untilMs - 1)).toLocaleDateString(locale,dateOptions) : missingLabel;
     const responseSpeeds = input.speedDetails
       ? '<dl class="response-speeds">' + input.speedDetails.map(([name, value]) =>
@@ -587,8 +797,11 @@
       + (input.showSessionMetrics === false ? '' : speedMetrics + metric(label('averageCache'),input.averageCache || missingLabel)
       + metric(label('firstResponse'),ms(session?.firstResponseMs ?? input.direct?.firstResponseMs)) + responseSpeeds);
     const updated = input.direct ? '' : updatedStamp(input, 'quota-updated');
-    return '<div class="overview-sections"><section class="business-section quota-block" data-resource-kind="' + esc(input.badgeKind) + '"><div class="business-label"><h3 class="section-title">' + dot('purple') + esc(root.usageState?.__remoteService ? label('remoteBudget') : input.badgeKind === 'deepseek' ? balanceLabel : label('quotaTitle')) + '</h3></div><div class="business-content">' + quotaContent(root,input) + (updated ? '<div class="health">' + updated + '</div>' : '') + '</div></section>'
-      + '<section class="business-section session-block"><div class="business-label"><h3 class="section-title">' + dot('blue') + esc(label('session')) + '</h3></div><div class="business-content">'
+    const heading = root.usageState?.__remoteService?.product === 'cockpit-tools' ? label('remoteBudget')
+      : !root.usageState?.__remoteService && input.badgeKind === 'deepseek' ? balanceLabel : label('quotaTitle');
+    const quotaSection = '<div class="overview-sections"><section class="business-section quota-block" data-resource-kind="' + esc(input.badgeKind) + '"><div class="business-label"><h3 class="section-title">' + dot('purple') + esc(heading) + '</h3></div><div class="business-content">' + quotaContent(root,input) + (updated ? '<div class="health">' + updated + '</div>' : '') + '</div></section>';
+    if (quotaOnly(root)) return quotaSection + '</div>';
+    return quotaSection + '<section class="business-section session-block"><div class="business-label"><h3 class="section-title">' + dot('blue') + esc(label('session')) + '</h3></div><div class="business-content">'
       + sessionAccounts(root,input,recent) + '<div class="session-metrics"><dl class="session-metric model"><dt>' + esc(label('model')) + '</dt><dd title="' + esc(sessionModel) + '">' + esc(sessionModel) + '</dd>'
       + (session?.upstreamModel && session.upstreamModel !== sessionModel ? '<dd class="metric-sub" title="' + esc(session.upstreamModel) + '">↳ ' + esc(session.upstreamModel) + '</dd>' : '') + '<dd class="metric-sub">' + esc(session?.reasoningEffort || '') + '</dd></dl>'
       + sessionMetrics + '</div></div></section>'
@@ -610,7 +823,7 @@
       + esc(label('more')) + '</button></div></section>';
   }
   function isRemoteLogView(root, s) {
-    return s.remoteLogs ?? (root.usageState?.__remoteService?.product === 'cockpit-tools');
+    return s.remoteLogs ?? Boolean(root.usageState?.__remoteService);
   }
   function fit(details, availableHeight = Infinity) {
     const width = details.getBoundingClientRect().width;
@@ -648,7 +861,8 @@
     return label(keys[s.unavailableReason] || 'serviceUnavailable');
   }
   function render(root, details, input) {
-    if (!input.direct) query(root);
+    const hideTabs = input.direct || quotaOnly(root);
+    if (!hideTabs) query(root);
     const s = state(root);
     if (!s.openPools || input.badgeKind !== s.poolKind) {
       s.poolKind = input.badgeKind;
@@ -661,11 +875,13 @@
     const busy = loading(s);
     const disabled = root.refreshing || root.hostAvailable === false || saving(s);
     const unavailable = s.available === false ? unavailableText(s) : '';
-    const error = s.choiceError ? label(s.choiceError) : root.refreshError ? usageLabels[root.refreshError] || label('refreshFailed') : s.error ? label('dataFailed') : unavailable;
+    const readError = s.tab === 'logs' && !root.refreshing && root.usageState?.__quotaReadError;
+    const error = s.choiceError ? label(s.choiceError) : root.refreshError ? usageLabels[root.refreshError] || label('refreshFailed')
+      : s.error ? label('dataFailed') : unavailable || (readError ? label(readError) : '');
     details.__cockpitOverviewHtml = overview(root,input);
     const html = '<header class="topbar"><span>' + esc(label('title')) + '</span><button class="close" type="button" data-cockpit-quota-close aria-label="' + esc(closeLabel) + '">×</button></header>'
-      + (input.direct ? '' : '<nav class="tabs" role="tablist" aria-label="' + esc(label('title')) + '">' + [['overview','overview'],['logs','requestsTitle']].map(([value,key]) => '<button class="tab" role="tab" id="cockpit-dialog-tab-' + value + '" aria-controls="cockpit-dialog-panel" aria-selected="' + (s.tab === value) + '" tabindex="' + (s.tab === value ? '0' : '-1') + '" type="button" data-cockpit-dialog-action="tab" data-value="' + value + '">' + esc(label(key)) + '</button>').join('') + '</nav>')
-      + '<div id="cockpit-dialog-panel"' + (input.direct ? '' : ' role="tabpanel" aria-labelledby="cockpit-dialog-tab-' + s.tab + '"') + ' class="panel modal-body cockpit-usage-body" data-view="' + s.tab + '">' + (s.tab === 'overview' ? details.__cockpitOverviewHtml : logs(root,input.locale)) + '</div>'
+      + (hideTabs ? '' : '<nav class="tabs" role="tablist" aria-label="' + esc(label('title')) + '">' + [['overview','overview'],['logs','requestsTitle']].map(([value,key]) => '<button class="tab" role="tab" id="cockpit-dialog-tab-' + value + '" aria-controls="cockpit-dialog-panel" aria-selected="' + (s.tab === value) + '" tabindex="' + (s.tab === value ? '0' : '-1') + '" type="button" data-cockpit-dialog-action="tab" data-value="' + value + '">' + esc(label(key)) + '</button>').join('') + '</nav>')
+      + '<div id="cockpit-dialog-panel"' + (hideTabs ? '' : ' role="tabpanel" aria-labelledby="cockpit-dialog-tab-' + s.tab + '"') + ' class="panel modal-body cockpit-usage-body" data-view="' + s.tab + '">' + (s.tab === 'overview' ? details.__cockpitOverviewHtml : logs(root,input.locale)) + '</div>'
       + '<footer class="footer"><div class="cockpit-usage-feedback" role="status" aria-live="polite">' + (error ? '<span role="alert" data-cockpit-quota-error>' + esc(error) + '</span>' : '')
       + (s.choiceSaved ? '<span class="choice-saved">' + esc(label('choiceSaved')) + '</span>' : '')
       + (s.error || s.available === false || s.choiceError ? '<button type="button" class="retry" data-cockpit-dialog-action="retry">' + esc(label('retry')) + '</button>' : '')
@@ -737,6 +953,40 @@
         else if (action === 'select' && s.picker && !loading(s) && !s.choiceError && root.hostAvailable !== false) {
           if (value !== 'auto' && !s.picker.items.some(item => item.reference === value && !item.paused && !item.unavailable)) return;
           if (button.getAttribute('aria-pressed') === 'true') { dismissPicker(root); return; }
+          if (!s.threadId) {
+            const picker = s.picker;
+            const selected = picker.items.find(item => item.reference === value) || null;
+            if (!selected) {
+              clearDraft(root);
+              s.accountChoice = {revision:0,selected:null};
+              s.picker = null;
+              s.returnToChoice = true;
+              root.render();
+              return;
+            }
+            const loadProto = () => (root.draftPrototype || (root.draftPrototype = draftPrototype().catch(() => null)));
+            loadProto().then(async proto => {
+              if (!proto) {
+                delete root.draftPrototype;
+                proto = await loadProto();
+              }
+              if (s !== root.dialogState || picker !== s.picker || binding(root) !== s.binding) return;
+              if (!proto) {
+                delete root.draftPrototype;
+                s.choiceError = 'choiceFailed';
+                root.render();
+                return;
+              }
+              try {
+                armDraft(root,selected,proto);
+                s.accountChoice = {revision:0,selected};
+                s.picker = null;
+                s.returnToChoice = true;
+              } catch { s.choiceError = 'choiceFailed'; }
+              root.render();
+            });
+            return;
+          }
           issue(root,null,false,'accounts',{driver:s.picker.driver,page:s.picker.page,target:value,revision:s.accountChoice.revision});
         }
         else if (action === 'pool' && Object.hasOwn(s, 'openPools')) {
@@ -783,5 +1033,5 @@
       };
     });
   }
-  return {render, place, query, reset, cancel, refresh, dismissPicker, rowSpeed, quotaTone, badge, accountBadge, platformKind, poolFields};
+  return {render, place, relayFields, query, clearDraft, reset, cancel, refresh, dismissPicker, rowSpeed, quotaTone, badge, accountBadge, platformKind, poolFields};
 })()
